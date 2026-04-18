@@ -103,7 +103,9 @@ class Dtype(BaseValidator[DtypeSupported]):
       if pd.api.types.is_dtype_equal(data.dtype, self.dtype):
         return SUCCESS
       # Special case for Datetime (allow US/MS/NS)
-      if isinstance(self, Datetime) and np.issubdtype(data.dtype, np.datetime64):
+      if isinstance(self, Datetime) and pd.api.types.is_datetime64_any_dtype(
+        data.dtype
+      ):
         return SUCCESS
       return ValidationResult(
         success=False, message=f"Expected dtype {self.dtype}, got {data.dtype}"
@@ -113,7 +115,7 @@ class Dtype(BaseValidator[DtypeSupported]):
       dtype = data[col].dtype
       if pd.api.types.is_dtype_equal(dtype, self.dtype):
         continue
-      if isinstance(self, Datetime) and np.issubdtype(dtype, np.datetime64):
+      if isinstance(self, Datetime) and pd.api.types.is_datetime64_any_dtype(dtype):
         continue
       failed_cols.append(col)
 

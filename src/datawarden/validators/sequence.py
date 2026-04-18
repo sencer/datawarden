@@ -163,7 +163,7 @@ class NoTimeGaps(BaseValidator["pd.Series[float] | pd.Index[float]"]):
   def validate(
     self, data: pd.Series[float] | pd.Index[float], context: ValidationContext
   ) -> ValidationResult:
-    if not np.issubdtype(data.dtype, np.datetime64):
+    if not pd.api.types.is_datetime64_any_dtype(data.dtype):
       return ValidationResult(
         success=False, message="NoTimeGaps requires datetime64 data"
       )
@@ -247,7 +247,7 @@ class MaxGap(BaseValidator["pd.Series[float] | pd.Index[float]"]):
   def validate(
     self, data: pd.Series[float] | pd.Index[float], context: ValidationContext
   ) -> ValidationResult:
-    if not np.issubdtype(data.dtype, np.datetime64):
+    if not pd.api.types.is_datetime64_any_dtype(data.dtype):
       return ValidationResult(success=False, message="MaxGap requires datetime64 data")
 
     # Normalize to ns for consistent int64 viewing
@@ -403,12 +403,12 @@ class MonoUp(BaseValidator["pd.Series[float] | pd.Index[float]"]):
     filled = pd.Series(vals, copy=False).ffill().values if has_nans else vals
     mask = np.empty(len(vals), dtype=np.bool_)
     mask[0] = True
-    
+
     s_vals = pd.Series(filled)
     if self.strict:
-      mask[1:] = (s_vals.iloc[1:].values > s_vals.iloc[:-1].values)
+      mask[1:] = s_vals.iloc[1:].values > s_vals.iloc[:-1].values
     else:
-      mask[1:] = (s_vals.iloc[1:].values >= s_vals.iloc[:-1].values)
+      mask[1:] = s_vals.iloc[1:].values >= s_vals.iloc[:-1].values
 
     # Reject NaNs by default (allowed if wrapped in Or(..., IsNaN))
     if has_nans:
@@ -416,14 +416,14 @@ class MonoUp(BaseValidator["pd.Series[float] | pd.Index[float]"]):
 
     context.extra[self._state_key] = vals[-1]
     pd_mask = pd.Series(mask, index=data if isinstance(data, pd.Index) else data.index)
-    
+
     if mask.all():
-        return SUCCESS
-        
+      return SUCCESS
+
     return ValidationResult(
-      success=False, 
-      message=f"Not monotonically increasing{' (strict)' if self.strict else ''}", 
-      mask=pd_mask
+      success=False,
+      message=f"Not monotonically increasing{' (strict)' if self.strict else ''}",
+      mask=pd_mask,
     )
 
   @override
@@ -499,12 +499,12 @@ class MonoDown(BaseValidator["pd.Series[float] | pd.Index[float]"]):
     filled = pd.Series(vals, copy=False).ffill().values if has_nans else vals
     mask = np.empty(len(vals), dtype=np.bool_)
     mask[0] = True
-    
+
     s_vals = pd.Series(filled)
     if self.strict:
-      mask[1:] = (s_vals.iloc[1:].values < s_vals.iloc[:-1].values)
+      mask[1:] = s_vals.iloc[1:].values < s_vals.iloc[:-1].values
     else:
-      mask[1:] = (s_vals.iloc[1:].values <= s_vals.iloc[:-1].values)
+      mask[1:] = s_vals.iloc[1:].values <= s_vals.iloc[:-1].values
 
     # Reject NaNs
     if has_nans:
@@ -514,12 +514,12 @@ class MonoDown(BaseValidator["pd.Series[float] | pd.Index[float]"]):
     pd_mask = pd.Series(mask, index=data if isinstance(data, pd.Index) else data.index)
 
     if mask.all():
-        return SUCCESS
+      return SUCCESS
 
     return ValidationResult(
-      success=False, 
-      message=f"Not monotonically decreasing{' (strict)' if self.strict else ''}", 
-      mask=pd_mask
+      success=False,
+      message=f"Not monotonically decreasing{' (strict)' if self.strict else ''}",
+      mask=pd_mask,
     )
 
   @override

@@ -1,5 +1,6 @@
 from .config import Overrides, get_config
 from .core import Validated, validate
+from .exceptions import LogicError, ValidationError
 from .validators import (
   And,
   BaseValidator,
@@ -66,6 +67,7 @@ __all__ = [
   "Is",
   "IsNaN",
   "Le",
+  "LogicError",
   "Lt",
   "MaxDiff",
   "MaxGap",
@@ -91,6 +93,7 @@ __all__ = [
   "Shape",
   "Unique",
   "Validated",
+  "ValidationError",
   "ValidationResult",
   "__version__",
   "get_config",

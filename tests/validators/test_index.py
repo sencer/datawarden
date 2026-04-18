@@ -143,7 +143,9 @@ class TestMonoUp:
       return data
 
     data = pd.Series([1, 2, 2, 3])
-    with pytest.raises(ValidationError, match=r"Not monotonically increasing \(strict\)"):
+    with pytest.raises(
+      ValidationError, match=r"Not monotonically increasing \(strict\)"
+    ):
       process(data)
 
   def test_monoup_strict_passes_on_strictly_increasing_values(self):
@@ -230,7 +232,9 @@ class TestMonoDown:
       return data
 
     data = pd.Series([3, 2, 2, 1])
-    with pytest.raises(ValidationError, match=r"Not monotonically decreasing \(strict\)"):
+    with pytest.raises(
+      ValidationError, match=r"Not monotonically decreasing \(strict\)"
+    ):
       process(data)
 
   def test_monodown_strict_passes_on_strictly_decreasing_values(self):
