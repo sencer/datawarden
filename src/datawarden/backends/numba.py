@@ -18,7 +18,7 @@ from ..common import NumbaContext
 from ..config import get_config
 
 if TYPE_CHECKING:
-  from collections.abc import Generator
+  from collections.abc import Generator, Sequence
   from types import ModuleType
 
   import numpy.typing as npt
@@ -58,7 +58,7 @@ class NumbaKernelsColumnMode(NamedTuple):
 
 
 def _fingerprint(
-  validators: list[ValidatorProtocol],
+  validators: Sequence[ValidatorProtocol],
   col_mode: bool = False,
   is_range_index: bool = False,
 ) -> str:
@@ -87,7 +87,7 @@ def _fingerprint(
 
 
 def _write_source(
-  validators: list[ValidatorProtocol], path: Path, is_range_index: bool = False
+  validators: Sequence[ValidatorProtocol], path: Path, is_range_index: bool = False
 ) -> None:
   """Generate and write Numba kernel source to disk.
 
@@ -172,7 +172,7 @@ def kernel_check_parallel(arr{idx_args}):
 
 
 def _write_source_column_mode(
-  validators: list[ValidatorProtocol],
+  validators: Sequence[ValidatorProtocol],
   col_map: dict[str, int],
   path: Path,
   is_range_index: bool = False,
@@ -269,7 +269,7 @@ _ATTR_CACHE = {
 
 
 def _get_cache_key(
-  validators: list[ValidatorProtocol],
+  validators: Sequence[ValidatorProtocol],
   cache_obj: ValidatorProtocol | None = None,
   col_mode: bool = False,
   is_range_index: bool = False,
@@ -349,7 +349,7 @@ class DiskCacheBackend:
 
   def compile(
     self,
-    validators: list[ValidatorProtocol],
+    validators: Sequence[ValidatorProtocol],
     cache_obj: ValidatorProtocol | None = None,
     is_range_index: bool = False,
   ) -> NumbaKernels:
@@ -389,7 +389,7 @@ class DiskCacheBackend:
 
   def compile_column_mode(
     self,
-    validators: list[ValidatorProtocol],
+    validators: Sequence[ValidatorProtocol],
     col_map: dict[str, int],
     cache_obj: ValidatorProtocol | None = None,
     is_range_index: bool = False,
@@ -433,7 +433,7 @@ class DiskCacheBackend:
   def validate(  # noqa: C901, PLR0914
     self,
     data: PandasLike,
-    validators: list[ValidatorProtocol],
+    validators: Sequence[ValidatorProtocol],
     cache_obj: ValidatorProtocol | None = None,
   ) -> tuple[bool, npt.NDArray[np.bool_] | None]:
     """Run Numba-accelerated validation."""
@@ -441,7 +441,7 @@ class DiskCacheBackend:
 
     # Optimization: check length upfront
     n_elements = len(data)
-    if hasattr(data, "columns"):
+    if isinstance(data, pd.DataFrame):
       n_elements *= len(data.columns)
 
     # Ensure we have a native numpy array for Numba
@@ -504,7 +504,7 @@ class DiskCacheBackend:
   def validate_column_mode(
     self,
     data: pd.DataFrame,
-    validators: list[ValidatorProtocol],
+    validators: Sequence[ValidatorProtocol],
     col_map: dict[str, int],
     n_rows: int,
     cache_obj: ValidatorProtocol | None = None,
@@ -576,7 +576,7 @@ _backend = DiskCacheBackend()
 
 def run_numba_validation(
   data: PandasLike,
-  validators: list[ValidatorProtocol],
+  validators: Sequence[ValidatorProtocol],
   cache_obj: ValidatorProtocol | None = None,
 ) -> tuple[bool, npt.NDArray[np.bool_] | None]:
   """Run Numba validation using the disk-cached backend."""
@@ -585,7 +585,7 @@ def run_numba_validation(
 
 def run_numba_validation_column_mode(
   data: pd.DataFrame,
-  validators: list[ValidatorProtocol],
+  validators: Sequence[ValidatorProtocol],
   col_map: dict[str, int],
   n_rows: int,
   cache_obj: ValidatorProtocol | None = None,

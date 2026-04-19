@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any, cast, overload, override
 import numpy as np
 import pandas as pd
 
-from ..backends.numba import run_numba_validation_column_mode
+from ..backends.numba import run_numba_validation, run_numba_validation_column_mode
 from ..config import get_config
 from .base import SUCCESS, BaseValidator, Priority, ValidationResult
 
@@ -18,15 +18,8 @@ if TYPE_CHECKING:
   from ..common import NumbaContext
   from ..context import ValidationContext
 
-  type NumericType = (
-    int
-    | float
-    | "np.ndarray[tuple[int, ...], np.dtype[np.floating]]"
-    | "pd.Series[float]"
-  )
-  type BooleanResult = (
-    bool | "np.ndarray[tuple[int, ...], np.dtype[np.bool_]]" | "pd.Series[bool]"
-  )
+  type NumericType = int | float | npt.NDArray[np.floating[Any]] | pd.Series[float]
+  type BooleanResult = bool | npt.NDArray[np.bool_] | pd.Series[bool]
 
 
 class NumericValidator[T: (pd.Series[float], pd.DataFrame, pd.Index)](
@@ -108,12 +101,12 @@ class NumericValidator[T: (pd.Series[float], pd.DataFrame, pd.Index)](
         if len(data.columns) > 1:
           raise ValueError("Direct DataFrame validation requires explicit targets")
         col_map = {data.columns[0]: 0}
+        success, mask = run_numba_validation_column_mode(
+          data, [self], col_map, len(data), cache_obj=self
+        )
       else:
-        col_map = None
+        success, mask = run_numba_validation(data, [self], cache_obj=self)
 
-      success, mask = run_numba_validation_column_mode(
-        data, [self], col_map, len(data), cache_obj=self
-      )
       if success:
         return SUCCESS
       if mask is not None:
@@ -159,6 +152,7 @@ class ComparisonValidator[T: (pd.Series[float], pd.DataFrame, pd.Index)](
   NumericValidator[T], ABC
 ):
   __slots__ = ("value",)
+  value: float | None
   op_str: str
 
   @overload
@@ -187,7 +181,10 @@ class ComparisonValidator[T: (pd.Series[float], pd.DataFrame, pd.Index)](
   @override
   def _get_mask_numpy(self, data: npt.NDArray[np.floating]) -> npt.NDArray[np.bool_]:
     if self.targets is None:
-      return self._compare(data, self.value)
+      if self.value is None:
+        raise RuntimeError("Scalar comparison requires a value")
+      res = self._compare(data, self.value)
+      return cast("npt.NDArray[np.bool_]", res)
     raise NotImplementedError("N-ary comparison uses validate override")
 
   @override

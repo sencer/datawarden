@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, cast, override
+from typing import TYPE_CHECKING, cast, override
 
 import numpy as np
 import pandas as pd
@@ -63,18 +63,26 @@ class MaxDiff[T: (pd.Series[float], pd.DataFrame)](NumericValidator[T]):
     has_nans = np.isnan(data).any()
 
     if data.ndim == 1:
-      filled = pd.Series(data, copy=False).ffill().values if has_nans else data
+      filled = pd.Series(data, copy=False).ffill().to_numpy() if has_nans else data
       diffs = np.abs(np.diff(filled))
       mask = np.empty(len(data), dtype=np.bool_)
       mask[0] = True
-      mask[1:] = diffs <= self.value
+      mask[1:] = (
+        diffs <= self.value
+        if "MaxDiff" in self.__class__.__name__
+        else diffs >= self.value
+      )
     else:
       # For DataFrame (2D), diff along rows
-      filled = pd.DataFrame(data, copy=False).ffill().values if has_nans else data
+      filled = pd.DataFrame(data, copy=False).ffill().to_numpy() if has_nans else data
       diffs = np.abs(np.diff(filled, axis=0))
       mask = np.empty(data.shape, dtype=np.bool_)
       mask[0, :] = True
-      mask[1:, :] = diffs <= self.value
+      mask[1:, :] = (
+        diffs <= self.value
+        if "MaxDiff" in self.__class__.__name__
+        else diffs >= self.value
+      )
 
     # Reject NaNs by default (they will be allowed if wrapped in Or(..., IsNaN))
     if has_nans:
@@ -135,14 +143,14 @@ class MinDiff[T: (pd.Series[float], pd.DataFrame)](NumericValidator[T]):
     has_nans = np.isnan(data).any()
 
     if data.ndim == 1:
-      filled = pd.Series(data, copy=False).ffill().values if has_nans else data
+      filled = pd.Series(data, copy=False).ffill().to_numpy() if has_nans else data
       diffs = np.abs(np.diff(filled))
       mask = np.empty(len(data), dtype=np.bool_)
       mask[0] = True
       mask[1:] = diffs >= self.value
     else:
       # For DataFrame (2D), diff along rows
-      filled = pd.DataFrame(data, copy=False).ffill().values if has_nans else data
+      filled = pd.DataFrame(data, copy=False).ffill().to_numpy() if has_nans else data
       diffs = np.abs(np.diff(filled, axis=0))
       mask = np.empty(data.shape, dtype=np.bool_)
       mask[0, :] = True
@@ -182,15 +190,15 @@ class NoTimeGaps(BaseValidator["pd.Series[float] | pd.Index[float]"]):
 
     # Normalize to ns for consistent int64 viewing
     if data.dtype == "datetime64[ns]":
-      vals = data.values
+      vals = data.to_numpy(copy=False)
     else:
-      vals = data.values.astype("datetime64[ns]")
+      vals = data.to_numpy(dtype="datetime64[ns]")
 
     if len(vals) == 0:
       return SUCCESS
 
     # Convert to nanoseconds int64 for faster diff
-    ts: npt.NDArray[np.int64] = vals.view(np.int64)
+    ts = vals.view(np.int64)
 
     last_ts = cast("int | None", context.extra.get(self._state_key))
     expected_ns = (
@@ -201,7 +209,7 @@ class NoTimeGaps(BaseValidator["pd.Series[float] | pd.Index[float]"]):
 
     if last_ts is not None:
       # Check gap between chunks
-      first_gap = ts[0] - last_ts
+      first_gap: int = int(ts[0]) - last_ts
       if first_gap != expected_ns:
         return ValidationResult(
           success=False,
@@ -264,14 +272,14 @@ class MaxGap(BaseValidator["pd.Series[float] | pd.Index[float]"]):
 
     # Normalize to ns for consistent int64 viewing
     if data.dtype == "datetime64[ns]":
-      vals = data.values
+      vals = data.to_numpy(copy=False)
     else:
-      vals = data.values.astype("datetime64[ns]")
+      vals = data.to_numpy(dtype="datetime64[ns]")
 
     if len(vals) == 0:
       return SUCCESS
 
-    ts: npt.NDArray[np.int64] = vals.view(np.int64)
+    ts = vals.view(np.int64)
     max_ns = (
       int(cast("pd.Timedelta", self.duration).total_seconds() * 1e9)
       if hasattr(self.duration, "total_seconds")
@@ -394,7 +402,7 @@ class MonoUp(BaseValidator["pd.Series[float] | pd.Index[float]"]):
     if len(data) == 0:
       return SUCCESS
 
-    vals = cast("npt.NDArray[np.floating[Any]]", data.values)
+    vals = data.to_numpy(copy=False)
     last_val = context.extra.get(self._state_key)
     if last_val is not None:
       res = bool(vals[0] > last_val if self.strict else vals[0] >= last_val)
@@ -490,7 +498,7 @@ class MonoDown(BaseValidator["pd.Series[float] | pd.Index[float]"]):
     if len(data) == 0:
       return SUCCESS
 
-    vals = cast("npt.NDArray[np.floating[Any]]", data.values)
+    vals = data.to_numpy(copy=False)
     last_val = context.extra.get(self._state_key)
     if last_val is not None:
       res = bool(vals[0] < last_val if self.strict else vals[0] <= last_val)

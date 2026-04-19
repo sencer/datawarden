@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import atexit
-from collections.abc import Callable
+from collections.abc import Sized
 import concurrent.futures
 from contextlib import suppress
 from functools import wraps
@@ -48,7 +48,7 @@ from .validators import (
 )
 
 if TYPE_CHECKING:
-  from collections.abc import Callable
+  from collections.abc import Callable, Sequence
 
   import numpy as np
 
@@ -156,9 +156,9 @@ def _extract_validators(args: tuple[object, ...]) -> list[BaseValidator[PandasLi
   return validators
 
 
-def _get_base_validators(base_type: object) -> list[BaseValidator[PandasLike]]:
+def _get_base_validators(base_type: object) -> Sequence[BaseValidator[PandasLike]]:
   """Get IsInstance validator for the base type."""
-  return [IsInstance(base_type)]
+  return [IsInstance[object](cast("type", base_type))]
 
 
 class ValidationPlan:
@@ -220,7 +220,10 @@ class ValidationPlan:
         validators = _extract_validators(args[1:])
 
         if validators:
-          all_validators = _get_base_validators(base_type) + validators
+          all_validators = [
+            *_get_base_validators(base_type),
+            *validators,
+          ]
           self.arg_plans[name] = OptimizedPlan(all_validators, allow_none=allow_none)
 
   def validate_args(self, *args: object, **kwargs: object) -> None:
@@ -320,7 +323,7 @@ class GlobalScopeWrap(BaseValidator[pd.DataFrame]):
     return f"Global({self.validator}, exclude={self.exclude_columns})"
 
 
-class NumbaFusedValidator(BaseValidator["pd.Series[float] | pd.DataFrame"]):
+class NumbaFusedValidator(BaseValidator[PandasLike]):
   __slots__ = ("fallback", "validators")
 
   def __init__(self, validators: list[BaseValidator[PandasLike]]) -> None:
@@ -341,7 +344,7 @@ class NumbaFusedValidator(BaseValidator["pd.Series[float] | pd.DataFrame"]):
   @override
   def validate(
     self,
-    data: pd.Series[float] | pd.DataFrame,
+    data: PandasLike,
     context: ValidationContext,
   ) -> ValidationResult:
     if get_config().use_numba and len(data) >= get_config().numba_threshold:
@@ -363,6 +366,11 @@ class NumbaFusedValidator(BaseValidator["pd.Series[float] | pd.DataFrame"]):
               reshaped, index=data.index, columns=data.columns, copy=False
             )
             return ValidationResult(success=False, message=str(self), mask=pd_mask)
+          if isinstance(data, pd.Index):
+            pd_mask = pd.Series(mask, index=data, copy=False)
+            return ValidationResult(success=False, message=str(self), mask=pd_mask)
+          pd_mask = pd.Series(mask, copy=False)
+          return ValidationResult(success=False, message=str(self), mask=pd_mask)
 
         # Fast path failed, no mask available
         return ValidationResult(
@@ -382,7 +390,9 @@ def _group_atoms[T: PandasLike](
   groups: dict[str, list[BaseValidator[PandasLike]]] = {}
   for a in atoms:
     if isinstance(a, Column):
-      groups.setdefault(f"col:{a.name}", []).append(a.validator)
+      groups.setdefault(f"col:{a.column}", []).append(
+        cast("BaseValidator[PandasLike]", a.validator)
+      )
     elif isinstance(a, NumericValidator) and a.targets is None and claimed_columns:
       groups.setdefault("__global__", []).append(a)
     else:
@@ -398,11 +408,15 @@ def _map_to_final[T: PandasLike](
 ) -> None:
   for sv in simplified:
     if target.startswith("col:"):
-      final.append(Column(target[4:], sv))
+      final.append(
+        cast(
+          "BaseValidator[T]", Column(target[4:], cast("BaseValidator[pd.Series]", sv))
+        )
+      )
     elif target == "__global__":
-      final.append(GlobalScopeWrap(sv, claimed_columns))
+      final.append(cast("BaseValidator[T]", GlobalScopeWrap(sv, claimed_columns)))
     else:
-      final.append(sv)
+      final.append(cast("BaseValidator[T]", sv))
 
 
 def _get_lb(gt_v: float | None, ge_v: float | None) -> tuple[float | None, bool]:
@@ -464,13 +478,13 @@ def _extract_numeric_bounds[T: PandasLike](
   others: list[BaseValidator[T]] = []
 
   for v in validators:
-    if isinstance(v, Gt) and v.targets is None:
+    if isinstance(v, Gt) and v.targets is None and v.value is not None:
       gt_v = max(gt_v, v.value) if gt_v is not None else v.value
-    elif isinstance(v, Ge) and v.targets is None:
+    elif isinstance(v, Ge) and v.targets is None and v.value is not None:
       ge_v = max(ge_v, v.value) if ge_v is not None else v.value
-    elif isinstance(v, Lt) and v.targets is None:
+    elif isinstance(v, Lt) and v.targets is None and v.value is not None:
       lt_v = min(lt_v, v.value) if lt_v is not None else v.value
-    elif isinstance(v, Le) and v.targets is None:
+    elif isinstance(v, Le) and v.targets is None and v.value is not None:
       le_v = min(le_v, v.value) if le_v is not None else v.value
     elif isinstance(v, NotNaN):
       has_not_nan = True
@@ -521,7 +535,7 @@ def _optimize[T: PandasLike](
     for transformed in v.transform():
       atoms.extend(transformed.decompose())
 
-  claimed_columns = [v.name for v in atoms if isinstance(v, Column)]
+  claimed_columns = [v.column for v in atoms if isinstance(v, Column)]
   groups = _group_atoms(atoms, claimed_columns)
 
   final_validators: list[BaseValidator[T]] = []
@@ -558,16 +572,17 @@ class OptimizedPlan[T: PandasLike]:
 
     cfg = get_config()
     data_len = -1
-    has_len = hasattr(data, "__len__")
 
-    if cfg.chunk_size_rows and has_len and isinstance(data, Slicable):
+    if cfg.chunk_size_rows and isinstance(data, Slicable):
       data_len = len(data)
       if data_len > cfg.chunk_size_rows:
         return self._execute_chunked_msg(data, cfg.chunk_size_rows)
 
+    has_len = isinstance(data, Sized)
     if cfg.parallel_threshold_rows and self.heavy_validator_count > 1 and has_len:
       if data_len == -1:
         data_len = len(data)
+
       if data_len > cfg.parallel_threshold_rows and isinstance(
         data, (pd.Series, pd.DataFrame)
       ):
@@ -631,9 +646,6 @@ class OptimizedPlan[T: PandasLike]:
     return [r for r in results if r is not None]
 
   def _execute_chunked_msg(self, data: Slicable, chunk_size: int) -> str | None:
-    if not isinstance(data, Slicable):
-      return None
-
     results = self._execute_chunked(data, chunk_size)
     failed = [r for r in results if not r.success]
     if not failed:

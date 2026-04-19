@@ -36,9 +36,11 @@ class ValidationResult(NamedTuple):
       # .sum() on boolean-like ignores NA by default, and counts True as 1.
       num_success = self.mask.sum()
       if isinstance(num_success, pd.Series):
-        num_success = num_success.sum()
+        num_success = int(num_success.sum())
+      else:
+        num_success = int(num_success)
       total = self.mask.size
-      num_failures = total - int(num_success)
+      num_failures = total - num_success
       msg += f" ({num_failures}/{total} rows failed)"
     return msg
 
@@ -218,6 +220,7 @@ class BaseValidator[T: PandasLike](ABC):
 
     cfg = get_config()
     has_values = hasattr(data, "values")
+    pd_mask: pd.Series[bool] | pd.DataFrame
 
     # Use Numba for large data when enabled
     # Dynamic thresholding based on complexity:
@@ -238,7 +241,7 @@ class BaseValidator[T: PandasLike](ABC):
 
         if mask is not None:
           if isinstance(data, pd.Series):
-            pd_mask: pd.Series[bool] = pd.Series(mask, index=data.index, copy=False)
+            pd_mask = pd.Series(mask, index=data.index, copy=False)
           else:
             pd_mask = pd.DataFrame(
               mask.reshape(data.shape, order="F"),

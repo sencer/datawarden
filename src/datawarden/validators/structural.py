@@ -19,6 +19,7 @@ from .base import (
 if TYPE_CHECKING:
   import numpy.typing as npt
 
+  from ..common import NumbaContext
   from ..context import ValidationContext
 
 DIM_2D = 2
@@ -59,11 +60,13 @@ class Columns(And[pd.DataFrame]):
     /,
     *validators: BaseValidator[pd.Series[float]],
   ) -> None:
-    cols: list[Column] = [Column(name, *validators) for name in names]
+    cols: list[Column[pd.DataFrame]] = [
+      Column[pd.DataFrame](name, *validators) for name in names
+    ]
     super().__init__(*cols)
 
 
-type DtypeSupported = pd.Series[Any] | pd.DataFrame | pd.Index[Any]
+type DtypeSupported = pd.Series | pd.DataFrame | pd.Index
 
 
 class Dtype(BaseValidator[DtypeSupported]):
@@ -231,10 +234,10 @@ class Index(BaseValidator["pd.Series[float] | pd.DataFrame"]):
   ) -> None:
     super().__init__()
     # Clone validators to ensure state isolation (Prototype Pattern)
-    cloned: list[BaseValidator[pd.Index[Any]]] = [
+    cloned: list[BaseValidator[pd.Index]] = [
       ensure_instance(v).clone() for v in validators
     ]
-    self.validator: BaseValidator[pd.Index[Any]] = (
+    self.validator: BaseValidator[pd.Index] = (
       And(*cloned) if len(cloned) > 1 else cloned[0]
     )
     self.complexity = self.validator.complexity
@@ -274,7 +277,7 @@ class Index(BaseValidator["pd.Series[float] | pd.DataFrame"]):
     self,
     arr_name: str,
     idx_name: str,
-    ctx: object,
+    ctx: NumbaContext,
     parts: list[str],
     is_range_index: bool = False,
   ) -> None:
@@ -306,22 +309,23 @@ class Index(BaseValidator["pd.Series[float] | pd.DataFrame"]):
     return f"Index({self.validator})"
 
 
-class Column(BaseValidator["pd.Series[float] | pd.DataFrame"]):
+class Column[T: (pd.Series[float], pd.DataFrame)](BaseValidator[T]):
   __slots__ = ("column", "validator")
   priority = Priority.STRUCTURAL
 
   def __init__(
     self,
     column: str,
-    *validators: BaseValidator[pd.Series[Any]] | type[BaseValidator[pd.Series[Any]]],
+    *validators: BaseValidator[pd.Series] | type[BaseValidator[pd.Series]],
   ) -> None:
     super().__init__(column)
     self.column = column
-    cloned: list[BaseValidator[pd.Series[Any]]] = [
+    self.validator = And(*validators)
+    cloned: list[BaseValidator[pd.Series]] = [
       ensure_instance(v).clone() for v in validators
     ]
     if not cloned:
-      self.validator: BaseValidator[pd.Series[Any]] = Pass()
+      self.validator: BaseValidator[pd.Series] = Pass()
     elif len(cloned) == 1:
       self.validator = cloned[0]
     else:
@@ -355,7 +359,7 @@ class Column(BaseValidator["pd.Series[float] | pd.DataFrame"]):
     self,
     arr_name: str,
     idx_name: str,
-    ctx: object,
+    ctx: NumbaContext,
     parts: list[str],
     is_range_index: bool = False,
   ) -> None:
@@ -384,18 +388,22 @@ class Column(BaseValidator["pd.Series[float] | pd.DataFrame"]):
     if res.message:
       msg += f": {res.message}"
 
-    # Return a DataFrame mask with the failure in our column
+    # Return a mask with the failure in our column
     mask = None
     if res.mask is not None:
-      mask = pd.DataFrame(False, index=data.index, columns=data.columns)
-      mask[self.column] = res.mask
+      if isinstance(data, pd.DataFrame):
+        mask = pd.DataFrame(False, index=data.index, columns=data.columns)
+        mask[self.column] = res.mask
+      else:
+        # If data is a Series, just use the inner mask
+        mask = res.mask
 
     return ValidationResult(success=False, message=msg, mask=mask)
 
   @override
-  def decompose(self) -> list[BaseValidator[pd.Series[float] | pd.DataFrame]]:
+  def decompose(self) -> list[BaseValidator[T]]:
     inner_atoms = self.validator.decompose()
-    return [Column(self.column, atom) for atom in inner_atoms]
+    return [Column[T](self.column, atom) for atom in inner_atoms]
 
   @override
   def __str__(self) -> str:

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, cast, override
+from typing import TYPE_CHECKING, override
 
 import numpy as np
 import pandas as pd
@@ -54,8 +54,8 @@ class Is[T: PandasLike](BaseValidator[T]):
 
     # Handle numpy array / pandas object
     if hasattr(res, "all"):
-      all_result = cast("Any", res).all()
-      if all_result is True or all_result is np.True_:
+      all_result = np.all(res)
+      if all_result:
         return SUCCESS
       # res should be a mask here
       if isinstance(res, (pd.Series, pd.DataFrame)):
@@ -272,9 +272,9 @@ class OneOf[T: PandasLike](BaseValidator[T]):
   @override
   def validate(self, data: T, context: ValidationContext) -> ValidationResult:
     del context  # Unused
-    vals = data.values
+    vals = data.to_numpy(copy=False)
     mask: npt.NDArray[np.bool_] = np.isin(
-      cast("Any", vals), cast("npt.ArrayLike", list(self.values))
+      vals, np.array(list(self.values), dtype=object)
     )
 
     if mask.all():
@@ -311,9 +311,9 @@ class NotOneOf[T: PandasLike](BaseValidator[T]):
   @override
   def validate(self, data: T, context: ValidationContext) -> ValidationResult:
     del context  # Unused
-    vals = data.values
+    vals = data.to_numpy(copy=False)
     mask: npt.NDArray[np.bool_] = ~np.isin(
-      cast("Any", vals), cast("npt.ArrayLike", list(self.values))
+      vals, np.array(list(self.values), dtype=object)
     )
 
     if mask.all():
