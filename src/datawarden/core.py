@@ -355,21 +355,18 @@ class NumbaFusedValidator(BaseValidator[PandasLike]):
           return SUCCESS
 
         if mask is not None:
+          pd_mask: pd.Series[bool] | pd.DataFrame
           if isinstance(data, pd.Series):
-            pd_mask: pd.Series[bool] | pd.DataFrame = pd.Series(
-              mask, index=data.index, copy=False
-            )
-            return ValidationResult(success=False, message=str(self), mask=pd_mask)
-          if isinstance(data, pd.DataFrame):
+            pd_mask = pd.Series(mask, index=data.index, copy=False)
+          elif isinstance(data, pd.DataFrame):
             reshaped = mask.reshape(data.shape, order="F")
             pd_mask = pd.DataFrame(
               reshaped, index=data.index, columns=data.columns, copy=False
             )
-            return ValidationResult(success=False, message=str(self), mask=pd_mask)
-          if isinstance(data, pd.Index):
+          elif isinstance(data, pd.Index):
             pd_mask = pd.Series(mask, index=data, copy=False)
-            return ValidationResult(success=False, message=str(self), mask=pd_mask)
-          pd_mask = pd.Series(mask, copy=False)
+          else:
+            pd_mask = pd.Series(mask, copy=False)
           return ValidationResult(success=False, message=str(self), mask=pd_mask)
 
         # Fast path failed, no mask available
