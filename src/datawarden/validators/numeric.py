@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast, overload, override
+from abc import ABC, abstractmethod
+from typing import TYPE_CHECKING, Any, cast, overload, override
 
 import numpy as np
 import pandas as pd
@@ -28,7 +29,9 @@ if TYPE_CHECKING:
   )
 
 
-class NumericValidator[T: (pd.Series[float], pd.DataFrame, pd.Index)](BaseValidator[T]):
+class NumericValidator[T: (pd.Series[float], pd.DataFrame, pd.Index)](
+  BaseValidator[T], ABC
+):
   __slots__ = ("targets",)
   priority = Priority.VECTORIZED
 
@@ -37,6 +40,17 @@ class NumericValidator[T: (pd.Series[float], pd.DataFrame, pd.Index)](BaseValida
   ) -> None:
     super().__init__(name)
     self.targets = targets
+
+  @abstractmethod
+  def _validate_range(self, start: int, stop: int, step: int, length: int) -> bool:
+    """Validate a RangeIndex without materializing it."""
+
+  @override
+  @abstractmethod
+  def _get_mask_numpy(
+    self, data: npt.NDArray[np.floating[Any]]
+  ) -> npt.NDArray[np.bool_]:
+    """Get boolean mask using NumPy."""
 
   @staticmethod
   def _check_mask_success(mask: npt.NDArray[np.bool_]) -> bool:
@@ -142,7 +156,7 @@ class NumericValidator[T: (pd.Series[float], pd.DataFrame, pd.Index)](BaseValida
 
 
 class ComparisonValidator[T: (pd.Series[float], pd.DataFrame, pd.Index)](
-  NumericValidator[T]
+  NumericValidator[T], ABC
 ):
   __slots__ = ("value",)
   op_str: str
@@ -421,6 +435,14 @@ class Eq[T: (pd.Series[float], pd.DataFrame, pd.Index)](NumericValidator[T]):
     super().__init__()
     self.value = value
 
+  @override
+  def _validate_range(self, start: int, stop: int, step: int, length: int) -> bool:
+    if length == 0:
+      return True
+    if not isinstance(self.value, (int, float)):
+      return False
+    return length == 1 and start == self.value
+
   @property
   @override
   def numba_supported(self) -> bool:
@@ -459,6 +481,17 @@ class Ne[T: (pd.Series[float], pd.DataFrame, pd.Index)](NumericValidator[T]):
   def __init__(self, value: object, /) -> None:
     super().__init__()
     self.value = value
+
+  @override
+  def _validate_range(self, start: int, stop: int, step: int, length: int) -> bool:
+    if length == 0:
+      return True
+    last = start + (length - 1) * step
+    if not isinstance(self.value, (int, float)):
+      return True
+    return (start > self.value and last > self.value) or (
+      start < self.value and last < self.value
+    )
 
   @property
   @override
@@ -667,6 +700,10 @@ class Finite[T: (pd.Series[float], pd.DataFrame, pd.Index)](NumericValidator[T])
 
 class Infinite[T: (pd.Series[float], pd.DataFrame, pd.Index)](NumericValidator[T]):
   __slots__ = ()
+
+  @override
+  def _validate_range(self, start: int, stop: int, step: int, length: int) -> bool:
+    return False
 
   @property
   @override

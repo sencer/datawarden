@@ -24,6 +24,12 @@ class MaxDiff[T: (pd.Series[float], pd.DataFrame)](NumericValidator[T]):
     super().__init__()
     self.value = value
 
+  @override
+  def _validate_range(self, start: int, stop: int, step: int, length: int) -> bool:
+    if length < MIN_LEN_FOR_DIFF:
+      return True
+    return abs(step) <= self.value
+
   @property
   @override
   def numba_supported(self) -> bool:
@@ -89,6 +95,12 @@ class MinDiff[T: (pd.Series[float], pd.DataFrame)](NumericValidator[T]):
   def __init__(self, value: float, /) -> None:
     super().__init__()
     self.value = value
+
+  @override
+  def _validate_range(self, start: int, stop: int, step: int, length: int) -> bool:
+    if length < MIN_LEN_FOR_DIFF:
+      return True
+    return abs(step) >= self.value
 
   @property
   @override
