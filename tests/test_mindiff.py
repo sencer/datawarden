@@ -62,6 +62,55 @@ class TestMinDiff:
     result = MinDiff(2.0).validate(df, ctx)
     assert result.success
 
+  def test_mindiff_chunk_boundary_mask_series(self) -> None:
+    """Test MinDiff carries previous chunk value into the next chunk."""
+    s = pd.Series([1.0, 3.0, 5.0, 6.0])
+    validator = MinDiff(2)
+    ctx = ValidationContext(root_data=s)
+
+    assert validator.validate(s.iloc[:3], ctx).success
+    result = validator.validate(s.iloc[3:], ctx)
+
+    assert not result.success
+    pd.testing.assert_series_equal(
+      result.mask,
+      pd.Series([False], index=[3]),
+      check_names=False,
+    )
+
+  def test_mindiff_chunk_boundary_mask_dataframe(self) -> None:
+    """Test DataFrame boundary masks only failing columns."""
+    df = pd.DataFrame({"a": [1.0, 3.0, 5.0, 6.0], "b": [1.0, 3.0, 5.0, 8.0]})
+    validator = MinDiff(2)
+    ctx = ValidationContext(root_data=df)
+
+    assert validator.validate(df.iloc[:3], ctx).success
+    result = validator.validate(df.iloc[3:], ctx)
+
+    assert not result.success
+    pd.testing.assert_frame_equal(
+      result.mask,
+      pd.DataFrame({"a": [False], "b": [True]}, index=[3]),
+    )
+
+  def test_mindiff_chunk_leading_nan_seeds_forward_fill_from_previous_chunk(
+    self,
+  ) -> None:
+    """Test leading NaNs do not break later diff checks in the same chunk."""
+    s = pd.Series([1.0, np.nan, 3.0])
+    validator = MinDiff(2)
+    ctx = ValidationContext(root_data=s)
+
+    assert validator.validate(s.iloc[:1], ctx).success
+    result = validator.validate(s.iloc[1:], ctx)
+
+    assert not result.success
+    pd.testing.assert_series_equal(
+      result.mask,
+      pd.Series([False, True], index=[1, 2]),
+      check_names=False,
+    )
+
 
 class TestMinDiffNumba:
   """Test MinDiff Numba support."""
@@ -112,7 +161,7 @@ class TestMinDiffComposition:
     assert result.success
 
   def test_positive_and_mindiff_large_data(self) -> None:
-    """Test composition with large data uses Numba fusion."""
+    """Test composition with large data remains valid."""
     n = 100_000
     s = pd.Series(np.cumsum(np.ones(n) * 2.0) + 1.0)
     validator = And(Positive, MinDiff(1.0))

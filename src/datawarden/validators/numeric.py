@@ -8,7 +8,7 @@ import pandas as pd
 
 from ..backends.numba import run_numba_validation, run_numba_validation_column_mode
 from ..config import get_config
-from .base import SUCCESS, BaseValidator, Priority, ValidationResult
+from .base import SUCCESS, BaseValidator, Or, Priority, ValidationResult
 
 if TYPE_CHECKING:
   from collections.abc import Sequence
@@ -688,11 +688,8 @@ class Finite[T: (pd.Series[float], pd.DataFrame, pd.Index)](NumericValidator[T])
     return "Finite"
 
   @override
-  def negate(self) -> NotNaN[T]:
-    # Negation of Finite is "either Infinite or NaN".
-    # But for optimization, we often treat them as separate.
-    # For now, let's keep it simple.
-    return NotNaN()
+  def negate(self) -> BaseValidator[T]:
+    return Or(Infinite(), IsNaN())
 
 
 class Infinite[T: (pd.Series[float], pd.DataFrame, pd.Index)](NumericValidator[T]):

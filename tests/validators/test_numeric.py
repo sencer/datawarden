@@ -108,3 +108,14 @@ def test_numeric_validators_dataframe():
   pd.testing.assert_frame_equal(
     res.mask, pd.DataFrame({"a": [True, False], "b": [True, False]})
   )
+
+
+def test_finite_negation_matches_non_finite_values() -> None:
+  res = (~Finite()).validate(pd.Series([1.0, np.inf, -np.inf, np.nan]), CTX)
+
+  assert not res.success
+  pd.testing.assert_series_equal(
+    res.mask,
+    pd.Series([False, True, True, True]),
+    check_names=False,
+  )

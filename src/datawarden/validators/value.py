@@ -42,6 +42,11 @@ class Is[T: PandasLike](BaseValidator[T]):
   def numba_supported(self) -> bool:
     return False
 
+  @property
+  @override
+  def chunkable(self) -> bool:
+    return False
+
   @override
   def validate(self, data: T, context: ValidationContext) -> ValidationResult:
     del context  # Unused

@@ -32,14 +32,16 @@ class ValidationResult(NamedTuple):
       and self.mask is not None
       and isinstance(self.mask, (pd.Series, pd.DataFrame))
     ):
-      # Count both False and NA as failures.
-      # .sum() on boolean-like ignores NA by default, and counts True as 1.
-      num_success = self.mask.sum()
-      if isinstance(num_success, pd.Series):
-        num_success = int(num_success.sum())
+      # Count both False and NA as failures. For DataFrames, report failed rows
+      # rather than failed cells so scoped column checks produce useful summaries.
+      valid_mask = self.mask.fillna(False)
+      if isinstance(valid_mask, pd.DataFrame):
+        row_success = valid_mask.all(axis=1)
+        num_success = int(row_success.sum())
+        total = len(row_success)
       else:
-        num_success = int(num_success)
-      total = self.mask.size
+        num_success = int(valid_mask.sum())
+        total = len(valid_mask)
       num_failures = total - num_success
       msg += f" ({num_failures}/{total} rows failed)"
     return msg
@@ -90,6 +92,16 @@ class BaseValidator[T: PandasLike](ABC):
     only be fusable if they are the only ones in the chain.
     """
     return self.numba_supported
+
+  @property
+  def chunkable(self) -> bool:
+    """Whether validation can run independently on data chunks."""
+    return True
+
+  @property
+  def requires_chunk_state(self) -> bool:
+    """Whether chunked validation needs state carried between chunks."""
+    return False
 
   def build_numba_expr(
     self,
@@ -311,6 +323,16 @@ class And[T: PandasLike](BaseValidator[T]):
   def numba_fusable(self) -> bool:
     return all(v.numba_fusable for v in self.validators)
 
+  @property
+  @override
+  def chunkable(self) -> bool:
+    return all(v.chunkable for v in self.validators)
+
+  @property
+  @override
+  def requires_chunk_state(self) -> bool:
+    return any(v.requires_chunk_state for v in self.validators)
+
   @override
   def build_numba_expr(
     self,
@@ -445,6 +467,16 @@ class Or[T: PandasLike](BaseValidator[T]):
   def numba_fusable(self) -> bool:
     return all(v.numba_fusable for v in self.validators)
 
+  @property
+  @override
+  def chunkable(self) -> bool:
+    return all(v.chunkable for v in self.validators)
+
+  @property
+  @override
+  def requires_chunk_state(self) -> bool:
+    return any(v.requires_chunk_state for v in self.validators)
+
   @override
   def build_numba_expr(
     self,
@@ -558,6 +590,16 @@ class Not[T: PandasLike](BaseValidator[T]):
   @override
   def numba_fusable(self) -> bool:
     return self.validator.numba_fusable
+
+  @property
+  @override
+  def chunkable(self) -> bool:
+    return self.validator.chunkable
+
+  @property
+  @override
+  def requires_chunk_state(self) -> bool:
+    return self.validator.requires_chunk_state
 
   @override
   def build_numba_expr(

@@ -183,6 +183,11 @@ class Shape(BaseValidator["pd.Series[float] | pd.DataFrame"]):
 
     return SUCCESS
 
+  @property
+  @override
+  def chunkable(self) -> bool:
+    return self.rows is None
+
   @override
   def __str__(self) -> str:
     return f"Shape(rows={self.rows}, cols={self.cols})"
@@ -256,6 +261,16 @@ class Index(BaseValidator["pd.Series[float] | pd.DataFrame"]):
   @override
   def uses_index(self) -> bool:
     return True
+
+  @property
+  @override
+  def chunkable(self) -> bool:
+    return self.validator.chunkable
+
+  @property
+  @override
+  def requires_chunk_state(self) -> bool:
+    return self.validator.requires_chunk_state
 
   @override
   def build_numba_expr(
@@ -342,6 +357,16 @@ class Column[T: (pd.Series[float], pd.DataFrame)](BaseValidator[T]):
   def numba_fusable(self) -> bool:
     return self.validator.numba_fusable
 
+  @property
+  @override
+  def chunkable(self) -> bool:
+    return self.validator.chunkable
+
+  @property
+  @override
+  def requires_chunk_state(self) -> bool:
+    return self.validator.requires_chunk_state
+
   @override
   def build_numba_expr(
     self,
@@ -392,7 +417,7 @@ class Column[T: (pd.Series[float], pd.DataFrame)](BaseValidator[T]):
     mask = None
     if res.mask is not None:
       if isinstance(data, pd.DataFrame):
-        mask = pd.DataFrame(False, index=data.index, columns=data.columns)
+        mask = pd.DataFrame(True, index=data.index, columns=data.columns)
         mask[self.column] = res.mask
       else:
         # If data is a Series, just use the inner mask

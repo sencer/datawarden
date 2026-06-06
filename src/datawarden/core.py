@@ -4,6 +4,7 @@ import atexit
 from collections.abc import Sized
 import concurrent.futures
 from contextlib import suppress
+import contextvars
 from functools import wraps
 import inspect
 import threading
@@ -27,7 +28,7 @@ import pandas as pd
 
 from .backends.numba import run_numba_validation
 from .config import get_config, skip_validation_var
-from .context import ValidationContext
+from .context import CHUNKED_EXECUTION_KEY, FULL_DATA_EXECUTION_KEY, ValidationContext
 from .exceptions import LogicError, ValidationError
 from .validators import (
   SUCCESS,
@@ -166,6 +167,7 @@ class ValidationPlan:
     "arg_indices",
     "arg_names",
     "arg_plans",
+    "chunk_size_rows_at_init",
     "defaults",
     "func",
     "func_name",
@@ -195,15 +197,18 @@ class ValidationPlan:
       if p.default is not inspect.Parameter.empty
     }
 
-    self.use_numba_at_init = get_config().use_numba
+    cfg = get_config()
+    self.use_numba_at_init = cfg.use_numba
+    self.chunk_size_rows_at_init = cfg.chunk_size_rows
     self._parse_signature()
 
     # Pre-calculated list of names that have validators
     self.validation_order = [name for name in self.arg_names if name in self.arg_plans]
 
-  def reoptimize(self, use_numba: bool) -> None:
-    """Re-optimize all argument plans with new Numba setting."""
+  def reoptimize(self, use_numba: bool, chunk_size_rows: int | None) -> None:
+    """Re-optimize all argument plans with settings that affect planning."""
     self.use_numba_at_init = use_numba
+    self.chunk_size_rows_at_init = chunk_size_rows
     self._parse_signature()
     self.validation_order = [name for name in self.arg_names if name in self.arg_plans]
 
@@ -322,6 +327,16 @@ class GlobalScopeWrap(BaseValidator[pd.DataFrame]):
   def __str__(self) -> str:
     return f"Global({self.validator}, exclude={self.exclude_columns})"
 
+  @property
+  @override
+  def chunkable(self) -> bool:
+    return self.validator.chunkable
+
+  @property
+  @override
+  def requires_chunk_state(self) -> bool:
+    return self.validator.requires_chunk_state
+
 
 class NumbaFusedValidator(BaseValidator[PandasLike]):
   __slots__ = ("fallback", "validators")
@@ -340,6 +355,16 @@ class NumbaFusedValidator(BaseValidator[PandasLike]):
   @override
   def uses_index(self) -> bool:
     return any(v.uses_index for v in self.validators)
+
+  @property
+  @override
+  def chunkable(self) -> bool:
+    return all(v.chunkable and not v.requires_chunk_state for v in self.validators)
+
+  @property
+  @override
+  def requires_chunk_state(self) -> bool:
+    return any(v.requires_chunk_state for v in self.validators)
 
   @override
   def validate(
@@ -514,12 +539,16 @@ def _fuse_and_simplify(
 ) -> list[BaseValidator[PandasLike]]:
   cfg = get_config()
   simplified = _fuse_numeric(validators)
-  if (
-    cfg.use_numba
-    and len([v for v in simplified if v.numba_supported]) >= NUMBA_FUSION_THRESHOLD
-  ):
-    numba_ready = [v for v in simplified if v.numba_supported]
-    others = [v for v in simplified if not v.numba_supported]
+  chunking_enabled = bool(cfg.chunk_size_rows)
+  can_fuse = [
+    v
+    for v in simplified
+    if v.numba_fusable and not (chunking_enabled and v.requires_chunk_state)
+  ]
+  if cfg.use_numba and len(can_fuse) >= NUMBA_FUSION_THRESHOLD:
+    numba_ready = can_fuse
+    numba_ready_ids = {id(v) for v in numba_ready}
+    others = [v for v in simplified if id(v) not in numba_ready_ids]
     return [NumbaFusedValidator(numba_ready), *others]
   return simplified
 
@@ -589,6 +618,7 @@ class OptimizedPlan[T: PandasLike]:
     for v in self.validators:
       if ctx is None:
         ctx = ValidationContext(root_data=data)
+        ctx.extra[FULL_DATA_EXECUTION_KEY] = True
       res = v.validate(data, ctx)
       if not res.success:
         return res.get_summary()
@@ -597,6 +627,7 @@ class OptimizedPlan[T: PandasLike]:
 
   def _execute_parallel_msg(self, data: PandasLike) -> str | None:
     ctx = ValidationContext(root_data=data)
+    ctx.extra[FULL_DATA_EXECUTION_KEY] = True
     results = self._execute_parallel(data, ctx)
     failed = [r for r in results if not r.success]
     if not failed:
@@ -607,17 +638,19 @@ class OptimizedPlan[T: PandasLike]:
     self,
     data: PandasLike,
     context: ValidationContext,
+    validators: list[BaseValidator[PandasLike]] | None = None,
   ) -> list[ValidationResult]:
-    results: list[ValidationResult | None] = [None] * len(self.validators)
+    active_validators = self.validators if validators is None else validators
+    results: list[ValidationResult | None] = [None] * len(active_validators)
     cfg = get_config()
 
     # Use cached executor
     executor = _get_executor(cfg.max_workers)
 
-    futures: dict[concurrent.futures.Future[ValidationResult], int] = {
-      executor.submit(v.validate, data, context): i
-      for i, v in enumerate(self.validators)
-    }
+    futures: dict[concurrent.futures.Future[ValidationResult], int] = {}
+    for i, v in enumerate(active_validators):
+      worker_context = contextvars.copy_context()
+      futures[executor.submit(worker_context.run, v.validate, data, context)] = i
 
     for future in concurrent.futures.as_completed(futures):
       idx = futures[future]
@@ -655,17 +688,25 @@ class OptimizedPlan[T: PandasLike]:
     chunk_size: int,
   ) -> list[ValidationResult]:
     validator_results: list[list[ValidationResult]] = [[] for _ in self.validators]
+    full_data_items = [(i, v) for i, v in enumerate(self.validators) if not v.chunkable]
+    chunkable_items = [(i, v) for i, v in enumerate(self.validators) if v.chunkable]
+    chunkable_validators = [v for _, v in chunkable_items]
 
     total_rows = len(data)
     context = ValidationContext(root_data=data)
     cfg = get_config()
+
+    for i, v in full_data_items:
+      validator_results[i].append(v.validate(data, context))
+
+    context.extra[CHUNKED_EXECUTION_KEY] = True
 
     # Check if we should parallelize WITHIN chunks
     # We only do this if the chunk itself is large enough to warrant parallelism
     use_parallel = (
       cfg.parallel_threshold_rows
       and chunk_size >= cfg.parallel_threshold_rows
-      and self.heavy_validator_count > 1
+      and sum(1 for v in chunkable_validators if v.priority >= Priority.VECTORIZED) > 1
     )
 
     for start in range(0, total_rows, chunk_size):
@@ -673,11 +714,11 @@ class OptimizedPlan[T: PandasLike]:
       chunk = data.iloc[start:end] if hasattr(data, "iloc") else data[start:end]
 
       if use_parallel:
-        chunk_results = self._execute_parallel(chunk, context)
-        for i, res in enumerate(chunk_results):
+        chunk_results = self._execute_parallel(chunk, context, chunkable_validators)
+        for (i, _), res in zip(chunkable_items, chunk_results, strict=False):
           validator_results[i].append(res)
       else:
-        for i, v in enumerate(self.validators):
+        for i, v in chunkable_items:
           res = v.validate(chunk, context)
           validator_results[i].append(res)
 
@@ -722,9 +763,12 @@ def validate[**P, R](func: Callable[P, R]) -> Callable[P, R]:
     if cfg.skip_validation:
       return func(*args, **kwargs)
 
-    # Re-optimize if Numba setting changed since plan creation
-    if cfg.use_numba != plan.use_numba_at_init:
-      plan.reoptimize(cfg.use_numba)
+    # Re-optimize if settings that affect planning changed since decoration.
+    if (
+      cfg.use_numba != plan.use_numba_at_init
+      or cfg.chunk_size_rows != plan.chunk_size_rows_at_init
+    ):
+      plan.reoptimize(cfg.use_numba, cfg.chunk_size_rows)
 
     try:
       plan.validate_args(*args, **kwargs)

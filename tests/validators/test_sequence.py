@@ -5,6 +5,7 @@ import pandas as pd
 import pytest
 
 from datawarden import Validated, validate
+from datawarden.context import ValidationContext
 from datawarden.exceptions import ValidationError
 from datawarden.validators import (
   Column,
@@ -274,3 +275,62 @@ class TestMaxDiff:
       assert result.equals(data)
     except ValidationError:
       pytest.fail("MaxDiff | IsNaN should have passed")
+
+  def test_maxdiff_chunk_boundary_mask_series(self):
+    """Test MaxDiff carries previous chunk value into the next chunk."""
+    s = pd.Series([1.0, 2.0, 3.0, 10.0])
+    validator = MaxDiff(2)
+    ctx = ValidationContext(root_data=s)
+
+    assert validator.validate(s.iloc[:3], ctx).success
+    result = validator.validate(s.iloc[3:], ctx)
+
+    assert not result.success
+    pd.testing.assert_series_equal(
+      result.mask,
+      pd.Series([False], index=[3]),
+      check_names=False,
+    )
+
+  def test_maxdiff_chunk_boundary_mask_dataframe(self):
+    """Test DataFrame boundary masks only failing columns."""
+    df = pd.DataFrame({"a": [1.0, 2.0, 3.0, 10.0], "b": [1.0, 2.0, 3.0, 4.0]})
+    validator = MaxDiff(2)
+    ctx = ValidationContext(root_data=df)
+
+    assert validator.validate(df.iloc[:3], ctx).success
+    result = validator.validate(df.iloc[3:], ctx)
+
+    assert not result.success
+    pd.testing.assert_frame_equal(
+      result.mask,
+      pd.DataFrame({"a": [False], "b": [True]}, index=[3]),
+    )
+
+  def test_maxdiff_chunk_boundary_uses_forward_filled_previous_value(self):
+    """Test chunked NaN handling matches full-data forward-fill behavior."""
+    s = pd.Series([1.0, np.nan, 2.0])
+    validator = MaxDiff(2)
+    ctx = ValidationContext(root_data=s)
+
+    first = validator.validate(s.iloc[:2], ctx)
+    second = validator.validate(s.iloc[2:], ctx)
+
+    assert not first.success
+    assert second.success
+
+  def test_maxdiff_chunk_leading_nan_seeds_forward_fill_from_previous_chunk(self):
+    """Test leading NaNs do not break later diff checks in the same chunk."""
+    s = pd.Series([1.0, np.nan, 2.0])
+    validator = MaxDiff(2)
+    ctx = ValidationContext(root_data=s)
+
+    assert validator.validate(s.iloc[:1], ctx).success
+    result = validator.validate(s.iloc[1:], ctx)
+
+    assert not result.success
+    pd.testing.assert_series_equal(
+      result.mask,
+      pd.Series([False, True], index=[1, 2]),
+      check_names=False,
+    )

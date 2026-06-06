@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, cast, override
 import numpy as np
 import pandas as pd
 
+from ..context import CHUNKED_EXECUTION_KEY, FULL_DATA_EXECUTION_KEY
 from .base import SUCCESS, BaseValidator, Priority, ValidationResult
 from .numeric import NumericValidator
 
@@ -14,6 +15,101 @@ if TYPE_CHECKING:
   from ..context import ValidationContext
 
 MIN_LEN_FOR_DIFF = 2
+
+type DiffState = float | npt.NDArray[np.floating]
+
+
+def _forward_filled_values(
+  data: npt.NDArray[np.floating],
+) -> tuple[npt.NDArray[np.floating], bool]:
+  has_nans = np.isnan(data).any()
+  if not has_nans:
+    return data, False
+
+  if data.ndim == 1:
+    return pd.Series(data, copy=False).ffill().to_numpy(), True
+  return pd.DataFrame(data, copy=False).ffill().to_numpy(), True
+
+
+def _last_filled_value(filled: npt.NDArray[np.floating]) -> DiffState:
+  value = filled[-1]
+  if isinstance(value, np.ndarray):
+    return value.copy()
+  return float(value)
+
+
+def _prepend_diff_state(
+  data: npt.NDArray[np.floating],
+  previous: DiffState,
+) -> npt.NDArray[np.floating]:
+  if data.ndim == 1:
+    return np.concatenate(([previous], data))
+
+  previous_row = np.asarray(previous).reshape(1, -1)
+  return np.vstack((previous_row, data))
+
+
+def _compare_diffs(
+  diffs: npt.NDArray[np.floating],
+  value: float,
+  *,
+  at_most: bool,
+) -> npt.NDArray[np.bool_]:
+  if at_most:
+    return diffs <= value
+  return diffs >= value
+
+
+def _diff_mask_with_state(
+  data: npt.NDArray[np.floating],
+  previous: DiffState | None,
+  value: float,
+  *,
+  at_most: bool,
+) -> tuple[npt.NDArray[np.bool_], DiffState]:
+  has_nans = np.isnan(data).any()
+  if previous is None:
+    filled, _ = _forward_filled_values(data)
+    if data.ndim == 1:
+      mask = np.empty(len(data), dtype=np.bool_)
+      mask[0] = True
+      mask[1:] = _compare_diffs(np.abs(np.diff(filled)), value, at_most=at_most)
+    else:
+      mask = np.empty(data.shape, dtype=np.bool_)
+      mask[0, :] = True
+      mask[1:, :] = _compare_diffs(
+        np.abs(np.diff(filled, axis=0)), value, at_most=at_most
+      )
+  else:
+    seeded = _prepend_diff_state(data, previous)
+    filled, _ = _forward_filled_values(seeded)
+    if data.ndim == 1:
+      diffs = np.abs(np.diff(filled))
+    else:
+      diffs = np.abs(np.diff(filled, axis=0))
+    mask = _compare_diffs(diffs, value, at_most=at_most)
+
+  if has_nans:
+    mask &= ~np.isnan(data)
+  return mask, _last_filled_value(filled)
+
+
+def _diff_result(
+  data: pd.Series[float] | pd.DataFrame,
+  mask_arr: npt.NDArray[np.bool_],
+  message: str,
+) -> ValidationResult:
+  if mask_arr.all():
+    return SUCCESS
+
+  if isinstance(data, pd.Series):
+    mask: pd.Series[bool] | pd.DataFrame = pd.Series(
+      mask_arr, index=data.index, copy=False
+    )
+  else:
+    mask = pd.DataFrame(mask_arr, index=data.index, columns=data.columns, copy=False)
+
+  return ValidationResult(success=False, message=message, mask=mask)
 
 
 class MaxDiff[T: (pd.Series[float], pd.DataFrame)](NumericValidator[T]):
@@ -40,6 +136,16 @@ class MaxDiff[T: (pd.Series[float], pd.DataFrame)](NumericValidator[T]):
   def numba_fusable(self) -> bool:
     return True
 
+  @property
+  @override
+  def requires_chunk_state(self) -> bool:
+    return True
+
+  @property
+  @override
+  def _state_key(self) -> str:
+    return f"maxdiff_{id(self)}_last"
+
   @override
   def build_numba_expr(
     self,
@@ -59,35 +165,29 @@ class MaxDiff[T: (pd.Series[float], pd.DataFrame)](NumericValidator[T]):
     if len(data) == 0:
       return np.array([], dtype=np.bool_)
 
-    # Optimize: avoid copy if no NaNs are present
-    has_nans = np.isnan(data).any()
-
-    if data.ndim == 1:
-      filled = pd.Series(data, copy=False).ffill().to_numpy() if has_nans else data
-      diffs = np.abs(np.diff(filled))
-      mask = np.empty(len(data), dtype=np.bool_)
-      mask[0] = True
-      mask[1:] = (
-        diffs <= self.value
-        if "MaxDiff" in self.__class__.__name__
-        else diffs >= self.value
-      )
-    else:
-      # For DataFrame (2D), diff along rows
-      filled = pd.DataFrame(data, copy=False).ffill().to_numpy() if has_nans else data
-      diffs = np.abs(np.diff(filled, axis=0))
-      mask = np.empty(data.shape, dtype=np.bool_)
-      mask[0, :] = True
-      mask[1:, :] = (
-        diffs <= self.value
-        if "MaxDiff" in self.__class__.__name__
-        else diffs >= self.value
-      )
-
-    # Reject NaNs by default (they will be allowed if wrapped in Or(..., IsNaN))
-    if has_nans:
-      mask &= ~np.isnan(data)
+    mask, _ = _diff_mask_with_state(data, None, self.value, at_most=True)
     return mask
+
+  @override
+  def validate(self, data: T, context: ValidationContext) -> ValidationResult:
+    if len(data) == 0:
+      return SUCCESS
+
+    vals = data.to_numpy(copy=False)
+    previous = cast("DiffState | None", context.extra.get(self._state_key))
+    if previous is None and not context.extra.get(CHUNKED_EXECUTION_KEY):
+      if context.extra.get(FULL_DATA_EXECUTION_KEY):
+        return super().validate(data, context)
+      filled, _ = _forward_filled_values(vals)
+      context.extra[self._state_key] = _last_filled_value(filled)
+      return super().validate(data, context)
+
+    mask_arr, last_value = _diff_mask_with_state(
+      vals, previous, self.value, at_most=True
+    )
+    context.extra[self._state_key] = last_value
+
+    return _diff_result(data, mask_arr, str(self))
 
   @override
   def __str__(self) -> str:
@@ -120,6 +220,16 @@ class MinDiff[T: (pd.Series[float], pd.DataFrame)](NumericValidator[T]):
   def numba_fusable(self) -> bool:
     return True
 
+  @property
+  @override
+  def requires_chunk_state(self) -> bool:
+    return True
+
+  @property
+  @override
+  def _state_key(self) -> str:
+    return f"mindiff_{id(self)}_last"
+
   @override
   def build_numba_expr(
     self,
@@ -139,27 +249,29 @@ class MinDiff[T: (pd.Series[float], pd.DataFrame)](NumericValidator[T]):
     if len(data) == 0:
       return np.array([], dtype=np.bool_)
 
-    # Optimize
-    has_nans = np.isnan(data).any()
-
-    if data.ndim == 1:
-      filled = pd.Series(data, copy=False).ffill().to_numpy() if has_nans else data
-      diffs = np.abs(np.diff(filled))
-      mask = np.empty(len(data), dtype=np.bool_)
-      mask[0] = True
-      mask[1:] = diffs >= self.value
-    else:
-      # For DataFrame (2D), diff along rows
-      filled = pd.DataFrame(data, copy=False).ffill().to_numpy() if has_nans else data
-      diffs = np.abs(np.diff(filled, axis=0))
-      mask = np.empty(data.shape, dtype=np.bool_)
-      mask[0, :] = True
-      mask[1:, :] = diffs >= self.value
-
-    # Reject NaNs by default
-    if has_nans:
-      mask &= ~np.isnan(data)
+    mask, _ = _diff_mask_with_state(data, None, self.value, at_most=False)
     return mask
+
+  @override
+  def validate(self, data: T, context: ValidationContext) -> ValidationResult:
+    if len(data) == 0:
+      return SUCCESS
+
+    vals = data.to_numpy(copy=False)
+    previous = cast("DiffState | None", context.extra.get(self._state_key))
+    if previous is None and not context.extra.get(CHUNKED_EXECUTION_KEY):
+      if context.extra.get(FULL_DATA_EXECUTION_KEY):
+        return super().validate(data, context)
+      filled, _ = _forward_filled_values(vals)
+      context.extra[self._state_key] = _last_filled_value(filled)
+      return super().validate(data, context)
+
+    mask_arr, last_value = _diff_mask_with_state(
+      vals, previous, self.value, at_most=False
+    )
+    context.extra[self._state_key] = last_value
+
+    return _diff_result(data, mask_arr, str(self))
 
   @override
   def __str__(self) -> str:
@@ -178,6 +290,11 @@ class NoTimeGaps(BaseValidator["pd.Series[float] | pd.Index[float]"]):
   @override
   def _state_key(self) -> str:
     return f"notimegaps_{id(self)}_last_ts"
+
+  @property
+  @override
+  def requires_chunk_state(self) -> bool:
+    return True
 
   @override
   def validate(
@@ -263,6 +380,11 @@ class MaxGap(BaseValidator["pd.Series[float] | pd.Index[float]"]):
   def _state_key(self) -> str:
     return f"maxgap_{id(self)}_last_ts"
 
+  @property
+  @override
+  def requires_chunk_state(self) -> bool:
+    return True
+
   @override
   def validate(
     self, data: pd.Series[float] | pd.Index[float], context: ValidationContext
@@ -330,6 +452,11 @@ class Unique[T: (pd.Series[float], pd.Index[float])](BaseValidator[T]):
   __slots__ = ()
   priority = Priority.COMPLEX
 
+  @property
+  @override
+  def chunkable(self) -> bool:
+    return False
+
   @override
   def validate(self, data: T, context: ValidationContext) -> ValidationResult:
     del context  # Unused
@@ -371,6 +498,11 @@ class MonoUp(BaseValidator["pd.Series[float] | pd.Index[float]"]):
   @override
   def numba_fusable(self) -> bool:
     # Can participate in Numba fusion when composed with other validators.
+    return True
+
+  @property
+  @override
+  def requires_chunk_state(self) -> bool:
     return True
 
   @override
@@ -468,6 +600,11 @@ class MonoDown(BaseValidator["pd.Series[float] | pd.Index[float]"]):
   @override
   def numba_fusable(self) -> bool:
     # Can participate in Numba fusion when composed with other validators.
+    return True
+
+  @property
+  @override
+  def requires_chunk_state(self) -> bool:
     return True
 
   @override

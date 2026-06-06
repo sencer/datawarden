@@ -66,6 +66,10 @@ def test_column() -> None:
   res = v.validate(df, CTX)
   assert not res.success
   assert "Column 'a' failed" in res.message
+  pd.testing.assert_frame_equal(
+    res.mask,
+    pd.DataFrame({"a": [False, False], "b": [True, True]}),
+  )
 
   # Does not exist
   v = Column("c", Gt(0))

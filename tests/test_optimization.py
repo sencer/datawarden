@@ -1,10 +1,11 @@
 import pandas as pd
 import pytest
 
-from datawarden import Validated, validate
-from datawarden.core import ValidationPlan
+from datawarden import Overrides, Validated, validate
+from datawarden.core import NumbaFusedValidator, ValidationPlan
 from datawarden.exceptions import LogicError, ValidationError
 from datawarden.validators.numeric import Ge, Gt, Lt, Positive
+from datawarden.validators.sequence import MaxDiff
 from datawarden.validators.structural import Column
 
 
@@ -97,3 +98,22 @@ def test_contradiction_logic_error() -> None:
     @validate
     def process(_df: Validated[pd.DataFrame, Gt(10), Lt(5)]) -> None:
       pass
+
+
+def test_chunk_state_validators_fuse_only_without_chunking() -> None:
+  def func(s: Validated[pd.Series, Gt(0), MaxDiff(2)]) -> pd.Series:
+    return s
+
+  plan = ValidationPlan(func)
+  assert any(
+    isinstance(v, NumbaFusedValidator) and "MaxDiff" in str(v)
+    for v in plan.arg_plans["s"].validators
+  )
+
+  with Overrides(chunk_size_rows=3):
+    chunked_plan = ValidationPlan(func)
+
+  assert not any(
+    isinstance(v, NumbaFusedValidator) and "MaxDiff" in str(v)
+    for v in chunked_plan.arg_plans["s"].validators
+  )

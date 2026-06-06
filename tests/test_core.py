@@ -61,3 +61,16 @@ def test_rich_error_message() -> None:
   msg = str(excinfo.value)
   assert "2/4 rows failed" in msg
   assert ">10" in msg
+
+
+def test_column_error_message_counts_failed_rows() -> None:
+  @validate
+  def func(df: Validated[pd.DataFrame, Column("a", Gt(0))]) -> bool:
+    del df
+    return True
+
+  df = pd.DataFrame({"a": [1, -1, 2], "b": [10, 11, 12]})
+  with pytest.raises(ValidationError) as excinfo:
+    func(df)
+
+  assert "1/3 rows failed" in str(excinfo.value)

@@ -6,8 +6,8 @@ import pytest
 from datawarden import Overrides, Validated, validate
 from datawarden.exceptions import ValidationError
 from datawarden.validators import Gt, Lt
-from datawarden.validators.sequence import MonoUp, NoTimeGaps
-from datawarden.validators.structural import Column
+from datawarden.validators.sequence import MaxDiff, MinDiff, MonoUp, NoTimeGaps, Unique
+from datawarden.validators.structural import Column, Index, Shape
 
 
 def test_chunking_execution() -> None:
@@ -121,6 +121,89 @@ def test_chunking_stateless_metric() -> None:
 
   with Overrides(chunk_size_rows=10), pytest.raises(ValidationError):
     process_gt(s_bad)
+
+
+def test_chunking_exact_shape_validates_full_data() -> None:
+  @validate
+  def process_shape(s: Annotated[pd.Series, Shape(rows=4)]) -> bool:
+    del s
+    return True
+
+  with Overrides(chunk_size_rows=2):
+    assert process_shape(pd.Series([1, 2, 3, 4]))
+
+  with Overrides(chunk_size_rows=2), pytest.raises(ValidationError) as exc:
+    process_shape(pd.Series([1, 2, 3, 4, 5]))
+
+  assert "Expected 4 rows, got 5" in str(exc.value)
+
+
+def test_chunking_unique_validates_across_chunks() -> None:
+  @validate
+  def process_unique(s: Annotated[pd.Series, Unique]) -> bool:
+    del s
+    return True
+
+  with Overrides(chunk_size_rows=2), pytest.raises(ValidationError):
+    process_unique(pd.Series([1, 2, 1, 3]))
+
+
+def test_chunking_index_unique_validates_across_chunks() -> None:
+  @validate
+  def process_index_unique(df: Annotated[pd.DataFrame, Index(Unique)]) -> bool:
+    del df
+    return True
+
+  df = pd.DataFrame({"a": [1, 2, 3, 4]}, index=[1, 2, 1, 3])
+
+  with Overrides(chunk_size_rows=2), pytest.raises(ValidationError):
+    process_index_unique(df)
+
+
+def test_chunking_maxdiff_validates_chunk_boundary() -> None:
+  @validate
+  def process_maxdiff(s: Annotated[pd.Series, MaxDiff(2)]) -> bool:
+    del s
+    return True
+
+  with Overrides(chunk_size_rows=3), pytest.raises(ValidationError):
+    process_maxdiff(pd.Series([1.0, 2.0, 3.0, 10.0]))
+
+
+def test_chunking_mindiff_validates_chunk_boundary() -> None:
+  @validate
+  def process_mindiff(s: Annotated[pd.Series, MinDiff(2)]) -> bool:
+    del s
+    return True
+
+  with Overrides(chunk_size_rows=3), pytest.raises(ValidationError):
+    process_mindiff(pd.Series([1.0, 3.0, 5.0, 6.0]))
+
+
+def test_chunking_maxdiff_dataframe_boundary_detects_failure() -> None:
+  @validate
+  def process_maxdiff(df: Annotated[pd.DataFrame, MaxDiff(2)]) -> bool:
+    del df
+    return True
+
+  df = pd.DataFrame({"a": [1.0, 2.0, 3.0, 10.0], "b": [1.0, 2.0, 3.0, 4.0]})
+
+  with Overrides(chunk_size_rows=3), pytest.raises(ValidationError) as exc:
+    process_maxdiff(df)
+
+  assert "MaxDiff(2)" in str(exc.value)
+
+
+def test_chunking_composed_maxdiff_validates_chunk_boundary() -> None:
+  @validate
+  def process_maxdiff(s: Annotated[pd.Series, Gt(0), MaxDiff(2)]) -> bool:
+    del s
+    return True
+
+  assert process_maxdiff(pd.Series([1.0, 2.0, 3.0, 4.0]))
+
+  with Overrides(chunk_size_rows=3), pytest.raises(ValidationError):
+    process_maxdiff(pd.Series([1.0, 2.0, 3.0, 10.0]))
 
 
 def test_chunking_with_parallelism() -> None:
