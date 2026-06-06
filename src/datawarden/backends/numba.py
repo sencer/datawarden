@@ -7,6 +7,7 @@ import hashlib
 import importlib.util
 from pathlib import Path
 import sys
+import tempfile
 import threading
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, cast
 
@@ -61,11 +62,16 @@ def _fingerprint(
   validators: Sequence[ValidatorProtocol],
   col_mode: bool = False,
   is_range_index: bool = False,
+  col_map: dict[str, int] | None = None,
 ) -> str:
   """Generate unique key for a validator expression."""
   parts = [BACKEND_VERSION, ":"]
   if col_mode:
     parts.append("COL:")
+    if col_map:
+      for col_name, col_index in sorted(col_map.items()):
+        parts.append(f"{col_name}={col_index};")
+      parts.append(":")
 
   needs_index = False
   for v in validators:
@@ -273,24 +279,31 @@ def _get_cache_key(
   cache_obj: ValidatorProtocol | None = None,
   col_mode: bool = False,
   is_range_index: bool = False,
+  col_map: dict[str, int] | None = None,
 ) -> str:
   attr = _ATTR_CACHE[col_mode, is_range_index]
-  if cache_obj is not None and hasattr(cache_obj, attr):
+  use_obj_cache = not col_mode
+  if use_obj_cache and cache_obj is not None and hasattr(cache_obj, attr):
     return cast("str", getattr(cache_obj, attr))
 
   # Also check first validator if it is the only one
-  if len(validators) == 1:
+  if use_obj_cache and len(validators) == 1:
     v0 = validators[0]
     if hasattr(v0, attr):
       return cast("str", getattr(v0, attr))
 
-  key = _fingerprint(validators, col_mode=col_mode, is_range_index=is_range_index)
+  key = _fingerprint(
+    validators,
+    col_mode=col_mode,
+    is_range_index=is_range_index,
+    col_map=col_map,
+  )
   obj = (
     cache_obj
     if cache_obj is not None
     else (validators[0] if len(validators) == 1 else None)
   )
-  if obj is not None:
+  if use_obj_cache and obj is not None:
     with suppress(AttributeError, TypeError):
       setattr(obj, attr, key)
   return key
@@ -338,14 +351,23 @@ class DiskCacheBackend:
     self._column_mode_cache: dict[str, NumbaKernelsColumnMode] = {}
     self._lock = threading.Lock()
     self.cache_dir = cache_dir or CACHE_DIR
-    self._ensure_cache_dir()
+    if not self._ensure_cache_dir() and cache_dir is None:
+      self.cache_dir = Path(tempfile.gettempdir()) / "datawarden" / "numba"
+      self._ensure_cache_dir()
 
-  def _ensure_cache_dir(self) -> None:
+  def _ensure_cache_dir(self) -> bool:
     """Create cache directory and add to sys.path."""
-    with suppress(OSError, PermissionError):
+    try:
       self.cache_dir.mkdir(parents=True, exist_ok=True)
-      if str(self.cache_dir) not in sys.path:
-        sys.path.append(str(self.cache_dir))
+      probe = self.cache_dir / ".write-test"
+      probe.write_text("", encoding="utf-8")
+      probe.unlink(missing_ok=True)
+    except OSError:
+      return False
+
+    if str(self.cache_dir) not in sys.path:
+      sys.path.append(str(self.cache_dir))
+    return True
 
   def compile(
     self,
@@ -396,7 +418,11 @@ class DiskCacheBackend:
   ) -> NumbaKernelsColumnMode:
     """Compile column-mode validators, using disk cache when available."""
     key = _get_cache_key(
-      validators, cache_obj, col_mode=True, is_range_index=is_range_index
+      validators,
+      cache_obj,
+      col_mode=True,
+      is_range_index=is_range_index,
+      col_map=col_map,
     )
     if key in self._column_mode_cache:
       return self._column_mode_cache[key]

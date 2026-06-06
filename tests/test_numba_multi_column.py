@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from datawarden import Validated, validate
+from datawarden import Overrides, Validated, validate
 from datawarden.context import ValidationContext
 from datawarden.exceptions import ValidationError
 from datawarden.validators import Ge, Gt, Le, Lt
@@ -119,6 +119,22 @@ class TestNumbaColumnComparison:
     ctx = ValidationContext(root_data=df)
     result = validator.validate(df, ctx)
     assert not result.success
+
+  def test_column_mode_cache_respects_dataframe_column_order(self) -> None:
+    """Column-mode kernels must not reuse stale offsets across column orders."""
+    validator = Ge("a", "b")
+    ctx = ValidationContext(root_data=None)
+
+    with Overrides(use_numba=True, numba_threshold=0, fail_fast=False):
+      valid = pd.DataFrame({"a": [2.0, 3.0], "b": [1.0, 2.0]})
+      assert validator.validate(valid, ctx).success
+
+      invalid_reordered = pd.DataFrame({"b": [2.0, 3.0], "a": [1.0, 2.0]})
+      result = validator.validate(invalid_reordered, ctx)
+
+    assert not result.success
+    assert result.mask is not None
+    assert result.mask.tolist() == [False, False]
 
 
 class TestNumbaColumnComparisonWithDecorator:
