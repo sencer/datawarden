@@ -34,7 +34,7 @@ class ValidationResult(NamedTuple):
     ):
       # Count both False and NA as failures. For DataFrames, report failed rows
       # rather than failed cells so scoped column checks produce useful summaries.
-      valid_mask = self.mask.fillna(False)
+      valid_mask = self.mask.notna() & self.mask
       if isinstance(valid_mask, pd.DataFrame):
         row_success = valid_mask.all(axis=1)
         num_success = int(row_success.sum())

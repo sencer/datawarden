@@ -24,6 +24,21 @@ type PredicateResult = (
 )
 
 
+def _all_true_no_na(mask: PredicateResult) -> bool:
+  if isinstance(mask, (pd.Series, pd.DataFrame)):
+    valid_mask = mask.notna() & mask
+    return bool(valid_mask.to_numpy(dtype=bool).all())
+
+  arr = np.asarray(mask)
+  if arr.shape == ():
+    value = arr.item()
+    return not bool(pd.isna(value)) and bool(value)
+
+  if np.asarray(pd.isna(arr)).any():
+    return False
+  return bool(arr.all())
+
+
 class Is[T: PandasLike](BaseValidator[T]):
   __slots__ = ("predicate",)
   priority = Priority.DEFAULT
@@ -59,8 +74,7 @@ class Is[T: PandasLike](BaseValidator[T]):
 
     # Handle numpy array / pandas object
     if hasattr(res, "all"):
-      all_result = np.all(res)
-      if all_result:
+      if _all_true_no_na(res):
         return SUCCESS
       # res should be a mask here
       if isinstance(res, (pd.Series, pd.DataFrame)):
@@ -107,7 +121,7 @@ class Rows(BaseValidator[pd.DataFrame]):
         success=False, message=f"Rows({self.name}) raised exception: {e}"
       )
 
-    if bool(mask.all()):
+    if _all_true_no_na(mask):
       return SUCCESS
     return ValidationResult(
       success=False, message=f"Rows({self.name}) failed", mask=mask

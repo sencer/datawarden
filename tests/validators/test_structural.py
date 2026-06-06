@@ -1,8 +1,11 @@
 import pandas as pd
+import pytest
 
+from datawarden import Validated, validate
 from datawarden.context import ValidationContext
+from datawarden.exceptions import ValidationError
 from datawarden.validators.numeric import Gt
-from datawarden.validators.structural import Column, Dtype, IsInstance, Shape
+from datawarden.validators.structural import Column, Dtype, Index, IsInstance, Shape
 
 CTX = ValidationContext(root_data=None)
 
@@ -31,6 +34,17 @@ def test_dtype() -> None:
 
   df_mixed = pd.DataFrame({"a": [1], "b": [2.0]})
   assert not v.validate(df_mixed, CTX).success
+
+
+def test_dtype_is_not_skipped_when_numeric_validator_is_accelerated() -> None:
+  @validate
+  def process(s: Validated[pd.Series, Dtype("float64"), Gt(0)]) -> bool:
+    del s
+    return True
+
+  invalid_dtype = pd.Series(range(1, 6001), dtype="int64")
+  with pytest.raises(ValidationError, match="Expected dtype float64"):
+    process(invalid_dtype)
 
 
 def test_shape() -> None:
@@ -76,3 +90,10 @@ def test_column() -> None:
   res = v.validate(df, CTX)
   assert not res.success
   assert "not found" in res.message
+
+
+def test_index_without_validators_is_noop() -> None:
+  v = IsInstance(pd.Series) & Index()
+  s = pd.Series([1, 2], index=["a", "b"])
+
+  assert v.validate(s, CTX).success

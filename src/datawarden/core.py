@@ -19,6 +19,7 @@ from typing import (
   cast,
   get_args,
   get_origin,
+  get_type_hints,
   override,
   runtime_checkable,
 )
@@ -162,6 +163,13 @@ def _get_base_validators(base_type: object) -> Sequence[BaseValidator[PandasLike
   return [IsInstance[object](cast("type", base_type))]
 
 
+def _resolve_type_hints(func: Callable[..., object]) -> dict[str, object]:
+  try:
+    return get_type_hints(func, include_extras=True)
+  except (AttributeError, NameError, TypeError):
+    return {}
+
+
 class ValidationPlan:
   __slots__ = (
     "arg_indices",
@@ -174,6 +182,7 @@ class ValidationPlan:
     "has_var_args",
     "parameters",
     "signature",
+    "type_hints",
     "use_numba_at_init",
     "validation_order",
   )
@@ -183,6 +192,7 @@ class ValidationPlan:
     self.func = func
     self.func_name = func.__name__
     self.signature = inspect.signature(func)
+    self.type_hints = _resolve_type_hints(func)
     self.arg_plans: dict[str, OptimizedPlan[PandasLike]] = {}
     self.arg_names = list(self.signature.parameters.keys())
     self.parameters = list(self.signature.parameters.values())
@@ -215,7 +225,7 @@ class ValidationPlan:
   def _parse_signature(self) -> None:
     self.arg_plans.clear()
     for name, param in self.signature.parameters.items():
-      hint = param.annotation
+      hint = self.type_hints.get(name, param.annotation)
       target_hint, allow_none = _unwrap_annotation(hint)
 
       origin = get_origin(target_hint)

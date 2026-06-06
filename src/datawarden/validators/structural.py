@@ -71,6 +71,7 @@ type DtypeSupported = pd.Series | pd.DataFrame | pd.Index
 
 class Dtype(BaseValidator[DtypeSupported]):
   __slots__ = ("dtype",)
+  priority = Priority.STRUCTURAL
 
   def __init__(self, dtype: object, /) -> None:
     super().__init__()
@@ -79,12 +80,12 @@ class Dtype(BaseValidator[DtypeSupported]):
   @property
   @override
   def numba_supported(self) -> bool:
-    return True
+    return False
 
   @property
   @override
   def numba_fusable(self) -> bool:
-    return True
+    return False
 
   @override
   def build_numba_expr(
@@ -242,9 +243,12 @@ class Index(BaseValidator["pd.Series[float] | pd.DataFrame"]):
     cloned: list[BaseValidator[pd.Index]] = [
       ensure_instance(v).clone() for v in validators
     ]
-    self.validator: BaseValidator[pd.Index] = (
-      And(*cloned) if len(cloned) > 1 else cloned[0]
-    )
+    if not cloned:
+      self.validator: BaseValidator[pd.Index] = Pass()
+    elif len(cloned) == 1:
+      self.validator = cloned[0]
+    else:
+      self.validator = And(*cloned)
     self.complexity = self.validator.complexity
 
   @property
