@@ -15,7 +15,7 @@ def test_logic_double_negation():
   not_not_v = ~not_v
 
   # ~Ge(10) -> Lt(10). ~Lt(10) -> Ge(10)
-  assert ">=10" in str(not_not_v)
+  assert str(not_not_v) == "Ge(10)"
 
   data = pd.Series([5, 15])
   ctx = ValidationContext(root_data=data)
@@ -48,10 +48,11 @@ def test_and_flattening():
 def test_or_tautology_detection():
   """Test tautology detection: Or(V, ~V) -> Pass."""
   v3 = Lt(10)
-  v4 = ~v3  # Ge(10)
-  v = Or(v3, v4)
+  v = Or(v3, Not(v3))
   transformed = v.transform()[0]
   assert isinstance(transformed, Pass)
+  # Smart negation (~Lt(10) == Ge(10)) still rejects NaN: not a tautology.
+  assert not isinstance(Or(v3, ~v3).transform()[0], Pass)
 
 
 def test_operator_injection():

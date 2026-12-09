@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, cast, override
+from types import UnionType
+from typing import TYPE_CHECKING, Any, Union, cast, get_args, get_origin, override
 
 import numpy as np
 import pandas as pd
@@ -17,6 +18,8 @@ from .base import (
 )
 
 if TYPE_CHECKING:
+  from collections.abc import Iterable
+
   import numpy.typing as npt
 
   from ..common import NumbaContext
@@ -25,41 +28,95 @@ if TYPE_CHECKING:
 DIM_2D = 2
 
 
+def _flatten_types(tp: object) -> tuple[type, ...]:
+  """Flatten a type hint into classes usable with isinstance().
+
+  ``pd.Series[float]`` -> ``pd.Series``; ``A | B`` -> ``(A, B)``; ``Any`` and
+  other hints that cannot be checked at runtime -> ``(object,)``.
+  """
+  if tp is None:
+    return (type(None),)
+  origin = get_origin(tp)
+  if origin is Union or origin is UnionType:
+    return tuple(t for arg in get_args(tp) for t in _flatten_types(arg))
+  if origin is not None:
+    return _flatten_types(origin)
+  if isinstance(tp, type):
+    return (tp,)
+  return (object,)
+
+
+def _type_name(tp: object) -> str:
+  if not isinstance(tp, type):
+    return str(tp)
+  module = tp.__module__.split(".")[0]
+  return tp.__qualname__ if module == "builtins" else f"{module}.{tp.__qualname__}"
+
+
 class IsInstance[T](BaseValidator[PandasLike]):
-  __slots__ = ("type_",)
+  """The value is an instance of ``type_`` (a class, union or generic alias).
+
+  Following the numeric tower of PEP 484, ``float`` also accepts integers
+  (but not ``bool``).
+  """
+
+  __slots__ = ("_accepted", "_reject_bool", "type_")
   priority = Priority.STRUCTURAL
+  precondition = True
 
   def __init__(self, type_: type[T], /) -> None:
     super().__init__()
     self.type_ = type_
+    explicit = _flatten_types(type_)
+    accepted = explicit
+    if float in explicit:
+      accepted = (*explicit, int, np.integer)
+    self._accepted = accepted
+    self._reject_bool = float in explicit and not ({bool, int} & set(explicit))
+
+  def accepts(self, data: object) -> bool:
+    return isinstance(data, self._accepted) and not (
+      self._reject_bool and isinstance(data, (bool, np.bool_))
+    )
 
   @override
   def validate(self, data: PandasLike, context: ValidationContext) -> ValidationResult:
     del context  # Unused
-    if isinstance(data, self.type_):
+    if self.accepts(data):
       return SUCCESS
     return ValidationResult(
-      success=False, message=f"Expected {self.type_}, got {type(data)}"
+      success=False,
+      message=f"Expected {self._describe()}, got {_type_name(type(data))}",
     )
+
+  def _describe(self) -> str:
+    origin = get_origin(self.type_)
+    if origin is Union or origin is UnionType:
+      return " | ".join(_type_name(a) for a in get_args(self.type_))
+    return _type_name(self.type_)
 
   @override
   def __str__(self) -> str:
-    try:
-      name = self.type_.__name__
-    except AttributeError:
-      name = str(self.type_)
-    return f"IsInstance({name})"
+    return f"IsInstance({self._describe()})"
 
 
 class Columns(And[pd.DataFrame]):
+  """Apply the same validators to each of several columns."""
+
   __slots__ = ()
 
   def __init__(
     self,
-    names: list[str],
+    names: Iterable[str],
     /,
-    *validators: BaseValidator[pd.Series[float]],
+    *validators: BaseValidator[pd.Series[float]]
+    | type[BaseValidator[pd.Series[float]]],
   ) -> None:
+    if isinstance(names, str):
+      raise TypeError(
+        f"Columns() takes a list of column names, got the string {names!r}; "
+        + f"use Column({names!r}, ...) for a single column"
+      )
     cols: list[Column[pd.DataFrame]] = [
       Column[pd.DataFrame](name, *validators) for name in names
     ]
@@ -70,12 +127,18 @@ type DtypeSupported = pd.Series | pd.DataFrame | pd.Index
 
 
 class Dtype(BaseValidator[DtypeSupported]):
+  """The data (every column, for a DataFrame) has the given dtype."""
+
   __slots__ = ("dtype",)
   priority = Priority.STRUCTURAL
+  precondition = True
 
   def __init__(self, dtype: object, /) -> None:
     super().__init__()
-    self.dtype: np.dtype[Any] = np.dtype(cast("npt.DTypeLike", dtype))
+    # pandas_dtype also understands extension dtypes ("category", "Int64", ...).
+    self.dtype: np.dtype[Any] | pd.api.extensions.ExtensionDtype = (
+      pd.api.types.pandas_dtype(cast("npt.DTypeLike", dtype))
+    )
 
   @property
   @override
@@ -98,39 +161,34 @@ class Dtype(BaseValidator[DtypeSupported]):
     # Dtype is usually checked upfront, inside Numba loop it's a no-op
     parts.append("True")
 
+  def matches(self, dtype: object) -> bool:
+    # The name comparison makes Dtype("category") match any categorical dtype.
+    return pd.api.types.is_dtype_equal(dtype, self.dtype) or str(dtype) == str(
+      self.dtype
+    )
+
   @override
   def validate(
     self, data: DtypeSupported, context: ValidationContext
   ) -> ValidationResult:
     del context  # Unused
-    if isinstance(data, (pd.Series, pd.Index)):
-      if pd.api.types.is_dtype_equal(data.dtype, self.dtype):
-        return SUCCESS
-      # Special case for Datetime (allow US/MS/NS)
-      if isinstance(self, Datetime) and pd.api.types.is_datetime64_any_dtype(
-        data.dtype
-      ):
+    if not isinstance(data, pd.DataFrame):
+      if self.matches(data.dtype):
         return SUCCESS
       return ValidationResult(
-        success=False, message=f"Expected dtype {self.dtype}, got {data.dtype}"
+        success=False, message=f"Expected dtype {self._expected()}, got {data.dtype}"
       )
-    failed_cols = []
-    for col in data.columns:
-      dtype = data[col].dtype
-      if pd.api.types.is_dtype_equal(dtype, self.dtype):
-        continue
-      if isinstance(self, Datetime) and pd.api.types.is_datetime64_any_dtype(dtype):
-        continue
-      failed_cols.append(col)
 
-    if failed_cols:
+    failed = {str(c): str(t) for c, t in data.dtypes.items() if not self.matches(t)}
+    if failed:
       return ValidationResult(
         success=False,
-        message=f"Expected all columns to be {self.dtype}, failed: {failed_cols}",
+        message=f"Expected all columns to have dtype {self._expected()}, got {failed}",
       )
     return SUCCESS
-    # Unreachable for properly typed Validated[]
-    return ValidationResult(success=False, message="Not a Series or DataFrame")
+
+  def _expected(self) -> str:
+    return str(self.dtype)
 
   @override
   def __str__(self) -> str:
@@ -138,10 +196,20 @@ class Dtype(BaseValidator[DtypeSupported]):
 
 
 class Datetime(Dtype):
+  """Datetime data of any resolution (ns, us, ms, s), timezone-aware or naive."""
+
   __slots__ = ()
 
   def __init__(self) -> None:
     super().__init__("datetime64[ns]")
+
+  @override
+  def matches(self, dtype: object) -> bool:
+    return pd.api.types.is_datetime64_any_dtype(dtype)
+
+  @override
+  def _expected(self) -> str:
+    return "datetime64"
 
   @override
   def __str__(self) -> str:
@@ -149,8 +217,11 @@ class Datetime(Dtype):
 
 
 class Shape(BaseValidator["pd.Series[float] | pd.DataFrame"]):
+  """Exact number of rows and/or columns (``None`` means any)."""
+
   __slots__ = ("cols", "rows")
   priority = Priority.STRUCTURAL
+  precondition = True
 
   def __init__(self, rows: int | None = None, cols: int | None = None) -> None:
     super().__init__()
@@ -191,7 +262,10 @@ class Shape(BaseValidator["pd.Series[float] | pd.DataFrame"]):
 
   @override
   def __str__(self) -> str:
-    return f"Shape(rows={self.rows}, cols={self.cols})"
+    args = [
+      f"{k}={v}" for k, v in (("rows", self.rows), ("cols", self.cols)) if v is not None
+    ]
+    return f"Shape({', '.join(args)})"
 
 
 class NotEmpty(BaseValidator["pd.Series[float] | pd.DataFrame"]):
@@ -339,7 +413,6 @@ class Column[T: (pd.Series[float], pd.DataFrame)](BaseValidator[T]):
   ) -> None:
     super().__init__(column)
     self.column = column
-    self.validator = And(*validators)
     cloned: list[BaseValidator[pd.Series]] = [
       ensure_instance(v).clone() for v in validators
     ]

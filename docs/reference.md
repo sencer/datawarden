@@ -1,21 +1,21 @@
 # API Reference
 
-This page contains the automatically generated API reference for DataWarden.
+## Decorator
 
-## Core Decorator
-
-::: datawarden.decorator
+::: datawarden.core
     options:
       members:
         - validate
+        - Validated
 
-## Base Classes
+## Errors
 
-::: datawarden.base
+::: datawarden.exceptions
     options:
       members:
-        - Validator
-        - Validated
+        - ValidationError
+        - ValidationWarning
+        - LogicError
 
 ## Configuration
 
@@ -23,23 +23,36 @@ This page contains the automatically generated API reference for DataWarden.
     options:
       members:
         - Config
+        - Overrides
         - get_config
-        - overrides
-        - reset_config
+        - set
+        - reset
 
 ## Validators
 
-### Column Validators
-::: datawarden.validators.columns
+### Base classes and logic
 
-### Comparison Validators
-::: datawarden.validators.comparison
+::: datawarden.validators.base
+    options:
+      members:
+        - BaseValidator
+        - ValidationResult
+        - And
+        - Or
+        - Not
 
-### Value Validators
+### Comparisons and numeric checks
+
+::: datawarden.validators.numeric
+
+### Ranges, membership and custom predicates
+
 ::: datawarden.validators.value
 
-### Index Validators
-::: datawarden.validators.index
+### Sequences and time series
 
-### Gap Validators
-::: datawarden.validators.gaps
+::: datawarden.validators.sequence
+
+### Structure, columns and index
+
+::: datawarden.validators.structural

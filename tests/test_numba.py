@@ -22,9 +22,10 @@ def test_numba_fusion_execution() -> None:
   with pytest.raises(ValidationError) as excinfo:
     func(pd.DataFrame({"a": [0, 5, 11]}))
 
-  # Error message should come from Column('a', FusedValidator)
+  # Each failing part of the fused check is reported on its own line
   msg = str(excinfo.value)
-  assert "(>0.0 & <10.0)" in msg
+  assert "Column 'a' failed: Gt(0) (1/3 rows failed)" in msg
+  assert "Column 'a' failed: Lt(10) (1/3 rows failed)" in msg
 
 
 def test_numba_large_data() -> None:
@@ -63,4 +64,5 @@ def test_numba_root_fusion() -> None:
     func(pd.DataFrame({"a": [0, 5], "b": [1, 11]}))
 
   msg = str(excinfo.value)
-  assert "(>0.0 & <10.0)" in msg
+  assert "Gt(0) (1/2 rows failed)" in msg
+  assert "Lt(10) (1/2 rows failed)" in msg

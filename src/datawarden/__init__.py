@@ -1,6 +1,9 @@
-from .config import Overrides, get_config
+"""Declarative, JIT-accelerated validation for pandas using type annotations."""
+
+from . import config
+from .config import Config, Overrides, get_config
 from .core import Validated, validate
-from .exceptions import LogicError, ValidationError
+from .exceptions import LogicError, ValidationError, ValidationWarning
 from .validators import (
   And,
   BaseValidator,
@@ -23,6 +26,7 @@ from .validators import (
   Lt,
   MaxDiff,
   MaxGap,
+  MinDiff,
   MonoDown,
   MonoUp,
   Ne,
@@ -46,7 +50,7 @@ from .validators import (
   ValidationResult,
 )
 
-__version__ = "0.1.2"
+__version__ = "0.2.0"
 
 __all__ = [
   "And",
@@ -54,6 +58,7 @@ __all__ = [
   "Between",
   "Column",
   "Columns",
+  "Config",
   "Datetime",
   "Dtype",
   "Empty",
@@ -71,6 +76,7 @@ __all__ = [
   "Lt",
   "MaxDiff",
   "MaxGap",
+  "MinDiff",
   "MonoDown",
   "MonoUp",
   "Ne",
@@ -95,7 +101,9 @@ __all__ = [
   "Validated",
   "ValidationError",
   "ValidationResult",
+  "ValidationWarning",
   "__version__",
+  "config",
   "get_config",
   "validate",
 ]

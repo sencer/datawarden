@@ -4,7 +4,7 @@ from abc import ABC, abstractmethod
 from contextlib import suppress
 import copy
 from enum import IntEnum
-from typing import TYPE_CHECKING, NamedTuple, Self, override
+from typing import TYPE_CHECKING, ClassVar, NamedTuple, Self, override
 
 import numpy as np  # noqa: TC002 (used at runtime for type checks)
 import pandas as pd
@@ -21,14 +21,23 @@ if TYPE_CHECKING:
 
 
 class ValidationResult(NamedTuple):
+  """Outcome of one check.
+
+  ``mask`` (optional) is a boolean Series/DataFrame aligned with the data where
+  ``False`` marks the offending rows/cells.
+  """
+
   success: bool
   message: str | None = None
   mask: pd.Series[bool] | pd.DataFrame | None = None
 
-  def get_summary(self, default_msg: str = "Validation failed") -> str:
+  def get_summary(
+    self, default_msg: str = "Validation failed", *, with_counts: bool = True
+  ) -> str:
     msg = self.message or default_msg
     if (
-      not self.success
+      with_counts
+      and not self.success
       and self.mask is not None
       and isinstance(self.mask, (pd.Series, pd.DataFrame))
     ):
@@ -66,9 +75,23 @@ def ensure_instance[T: PandasLike](
   return v
 
 
-class BaseValidator[T: PandasLike](ABC):
+class BaseValidator[T: PandasLike](ABC):  # noqa: PLR0904
+  """Base class for all validators.
+
+  Subclasses implement :meth:`validate`, returning :data:`SUCCESS` or a failed
+  :class:`ValidationResult`. Optional class attributes:
+
+  * ``priority``: execution order; cheap checks (low values) run first.
+  * ``precondition``: if ``True`` and the check fails, the remaining checks for
+    that argument are skipped (they would only produce noise).
+
+  Override the ``chunkable`` / ``requires_chunk_state`` properties for checks
+  that need the whole dataset or state carried between chunks.
+  """
+
   __slots__ = ("_numba_key", "complexity", "name")
   priority: int = Priority.DEFAULT
+  precondition: ClassVar[bool] = False
 
   def __init__(self, name: str | None = None) -> None:
     self.name = name
@@ -163,6 +186,14 @@ class BaseValidator[T: PandasLike](ABC):
 
   def clone(self) -> Self:
     return copy.copy(self)
+
+  @override
+  def __str__(self) -> str:
+    return type(self).__name__
+
+  @override
+  def __repr__(self) -> str:
+    return str(self)
 
   @property
   def _state_key(self) -> str:
@@ -302,7 +333,6 @@ class And[T: PandasLike](BaseValidator[T]):
     self.complexity = max(1, sum(v.complexity for v in self.validators))
 
   @override
-  @override
   def clone(self) -> And[T]:
     # Re-instantiate to trigger deep cloning in __init__
     return And(*self.validators)
@@ -423,7 +453,7 @@ class And[T: PandasLike](BaseValidator[T]):
 
   @override
   def transform(self) -> list[BaseValidator[T]]:
-    # Contradiction detection: And(A, ~A) -> Fail
+    # Contradiction: And(A, ~A) can never pass on non-empty data.
     for v in self.validators:
       if ~v in self.validators:
         return [Fail()]
@@ -554,9 +584,10 @@ class Or[T: PandasLike](BaseValidator[T]):
 
   @override
   def transform(self) -> list[BaseValidator[T]]:
-    # Tautology detection: Or(A, ~A) -> Pass
+    # Tautology: Or(A, Not(A)) always passes. "Smart" negations are not exact
+    # complements (Gt(0) | Le(0) still rejects NaN), so they are not folded.
     for v in self.validators:
-      if ~v in self.validators:
+      if not isinstance(v, Not) and Not(v) in self.validators:
         return [Pass()]
     return [self]
 
@@ -644,7 +675,7 @@ class Not[T: PandasLike](BaseValidator[T]):
     res = self.validator.validate(data, context)
     if not res.success:
       return SUCCESS
-    return ValidationResult(success=False, message=f"Not({self.validator}) failed")
+    return ValidationResult(success=False, message=str(self))
 
 
 class Pass[T: PandasLike](BaseValidator[T]):
@@ -662,4 +693,4 @@ class Fail[T: PandasLike](BaseValidator[T]):
   @override
   def validate(self, data: T, context: ValidationContext) -> ValidationResult:
     del data, context  # Unused
-    return ValidationResult(success=False, message="Always fail")
+    return ValidationResult(success=False, message="Fail (contradictory checks)")

@@ -18,13 +18,9 @@ def test_bound_simplification() -> None:
   opt_plan = plan.arg_plans["df"]
 
   # Gt(0), Gt(5), Ge(10) should simplify to Ge(10)
-  # Plus IsInstance(pd.DataFrame)
-  assert len(opt_plan.validators) == 2
-  # Find the numeric one
-  numeric_v = next(
-    v for v in opt_plan.validators if not str(v).startswith("IsInstance")
-  )
-  assert ">=10" in str(numeric_v)
+  # (the isinstance check is kept separately in opt_plan.type_check)
+  assert [str(v) for v in opt_plan.validators] == ["Ge(10)"]
+  assert str(opt_plan.type_check) == "IsInstance(pandas.DataFrame)"
 
 
 def test_not_nan_removal() -> None:
@@ -37,9 +33,7 @@ def test_not_nan_removal() -> None:
 
   # Positive decomposes to Gt(0) and NotNaN.
   # NotNaN should be removed because Gt(0) implies it for masks.
-  # Total: IsInstance, Gt(0)
-  assert len(opt_plan.validators) == 2
-  assert any("NotNaN" in str(v) for v in opt_plan.validators) is False
+  assert [str(v) for v in opt_plan.validators] == ["Positive"]
 
 
 def test_column_decomposition_and_simplification() -> None:
@@ -55,12 +49,7 @@ def test_column_decomposition_and_simplification() -> None:
   # Column("a", Positive) -> Column("a", Gt(0)), Column("a", NotNaN)
   # Column("a", Gt(5)) -> Column("a", Gt(5))
   # Simplifies to: Column("a", Gt(5))
-  # Plus IsInstance(pd.DataFrame)
-
-  assert len(opt_plan.validators) == 2
-  col_v = next(v for v in opt_plan.validators if str(v).startswith("Column"))
-  assert ">5" in str(col_v)
-  assert "NotNaN" not in str(col_v)
+  assert [str(v) for v in opt_plan.validators] == ["Column('a', Gt(5))"]
 
 
 def test_execution_with_simplified_plan() -> None:
@@ -76,8 +65,8 @@ def test_execution_with_simplified_plan() -> None:
   # It should NOT mention >0.0 separately if simplified
   # Even if Numba is enabled, _fuse_numeric simplifies bounds to a single Ge/Gt
   # if possible, which is more efficient.
-  assert ">10.0" in str(excinfo.value)
-  assert ">0.0" not in str(excinfo.value).replace(">10.0", "")
+  assert "Gt(10)" in str(excinfo.value)
+  assert "Gt(0)" not in str(excinfo.value)
 
 
 def test_implicit_override_logic() -> None:

@@ -12,9 +12,8 @@ from datawarden.validators import Gt
 @pytest.fixture(autouse=True)
 def reset_config() -> Generator[None, None, None]:
   """Ensure config is reset after each test."""
-  original = config.get_config()
   yield
-  config._config_var.set(original)
+  config.reset()
 
 
 def test_config_set_helper() -> None:

@@ -3,7 +3,7 @@ import pytest
 
 from datawarden import Positive, Validated, validate
 from datawarden.config import Overrides
-from datawarden.exceptions import ValidationError
+from datawarden.exceptions import ValidationError, ValidationWarning
 
 
 @validate
@@ -19,7 +19,7 @@ def test_warn_only() -> None:
     positive_only(s)
 
   # warn_only=True: issues warning, returns data
-  with Overrides(warn_only=True), pytest.warns(UserWarning, match=">0.0"):
+  with Overrides(warn_only=True), pytest.warns(ValidationWarning, match="Positive"):
     res = positive_only(s)
     assert res is s
 

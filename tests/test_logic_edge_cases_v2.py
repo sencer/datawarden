@@ -43,15 +43,21 @@ class TestTautologyDetection:
   """Tests for Or(A, ~A) -> Pass tautology detection."""
 
   def test_or_tautology_detection(self):
-    """Test that Or(A, ~A) is detected as tautology."""
+    """Or(A, Not(A)) is a tautology and folds to Pass."""
     v = Lt(10)
-    v_neg = ~v  # Ge(10)
-    or_v = Or(v, v_neg)
-
-    # transform() should detect tautology and return [Pass()]
-    transformed = or_v.transform()
+    transformed = Or(v, Not(v)).transform()
     assert len(transformed) == 1
     assert isinstance(transformed[0], Pass)
+
+  def test_or_with_smart_negation_is_not_folded(self):
+    """Lt(10) | Ge(10) still rejects NaN, so it must not fold to Pass."""
+    v = Lt(10)
+    or_v = Or(v, ~v)  # ~Lt(10) == Ge(10)
+    transformed = or_v.transform()
+    assert not isinstance(transformed[0], Pass)
+    ctx = _make_context()
+    assert or_v.validate(pd.Series([1.0, 20.0]), ctx).success
+    assert not or_v.validate(pd.Series([1.0, np.nan]), ctx).success
 
   def test_or_with_pass_always_passes(self):
     """Test that Or with Pass validator always succeeds."""

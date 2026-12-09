@@ -228,4 +228,4 @@ def test_chunking_with_parallelism() -> None:
     # Should fail on 'b'
     with pytest.raises(ValidationError) as exc:
       process_parallel(df)
-    assert "Column 'b' failed: <10" in str(exc.value)
+    assert "Column 'b' failed: Lt(10)" in str(exc.value)

@@ -1,6 +1,6 @@
 import pandas as pd
 
-from datawarden import Gt, Le, Or, Validated, validate
+from datawarden import Gt, Le, Not, Or, Validated, validate
 from datawarden.core import OptimizedPlan
 from datawarden.validators.base import Pass
 
@@ -13,8 +13,11 @@ def test_tautology_optimization():
   # Check if negate works as expected for this test
   assert v1.negate() == v2
 
-  # OptimizedPlan should simplify Or(v1, v2)
-  plan = OptimizedPlan([Or(v1, v2)])
+  # Gt(0) | Le(0) still rejects NaN, so only the exact complement folds.
+  assert not any(isinstance(v, Pass) for v in OptimizedPlan([Or(v1, v2)]).validators)
+
+  # OptimizedPlan should simplify Or(v1, Not(v1))
+  plan = OptimizedPlan([Or(v1, Not(v1))])
 
   # It should have simplified to Pass()
   # Note: Or.transform() returns [Pass()]

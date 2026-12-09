@@ -61,4 +61,4 @@ def test_operator_overloads():
   assert isinstance(v, Or)
   v = ~Gt(5)
   assert isinstance(v, BaseValidator)
-  assert "<=" in str(v)
+  assert str(v) == "Le(5)"

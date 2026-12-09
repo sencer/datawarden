@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, cast, overload, override
+import operator
+from typing import TYPE_CHECKING, Any, ClassVar, cast, overload, override
 
 import numpy as np
 import pandas as pd
@@ -11,7 +12,7 @@ from ..config import get_config
 from .base import SUCCESS, BaseValidator, Or, Priority, ValidationResult
 
 if TYPE_CHECKING:
-  from collections.abc import Sequence
+  from collections.abc import Callable, Sequence
 
   import numpy.typing as npt
 
@@ -93,7 +94,8 @@ class NumericValidator[T: (pd.Series[float], pd.DataFrame, pd.Index)](
       return None
 
   def _validate_numba(self, data: T) -> ValidationResult | None:
-    if not (self.numba_supported and get_config().use_numba):
+    cfg = get_config()
+    if not cfg.use_numba or len(data) < cfg.numba_threshold or not self.numba_supported:
       return None
 
     try:
@@ -130,8 +132,14 @@ class NumericValidator[T: (pd.Series[float], pd.DataFrame, pd.Index)](
       return ValidationResult(
         success=False, message=str(self), mask=self._build_error_mask(data, mask)
       )
-    except (AttributeError, NotImplementedError, TypeError, ValueError):
-      return ValidationResult(success=False, message="Validation logic not implemented")
+    except (AttributeError, NotImplementedError, TypeError, ValueError) as e:
+      dtype = getattr(data, "dtype", None) or getattr(data, "dtypes", "?")
+      if isinstance(dtype, pd.Series):
+        dtype = ", ".join(sorted({str(d) for d in dtype}))
+      return ValidationResult(
+        success=False,
+        message=f"{self} cannot be applied to data of dtype {dtype} ({e})",
+      )
 
   @override
   def validate(self, data: T, context: ValidationContext) -> ValidationResult:
@@ -148,43 +156,104 @@ class NumericValidator[T: (pd.Series[float], pd.DataFrame, pd.Index)](
     return self._validate_standard(data)
 
 
+def format_number(value: object) -> str:
+  """Format numbers compactly for messages: 0.0 -> '0', 0.5 -> '0.5'."""
+  if isinstance(value, float) and value.is_integer() and abs(value) < 1e15:  # noqa: PLR2004
+    return str(int(value))
+  return repr(value) if isinstance(value, str) else str(value)
+
+
+def _is_real_number(value: object) -> bool:
+  return isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(
+    value, (bool, np.bool_)
+  )
+
+
+# Max targets for smart negation of N-ary comparisons
+MAX_SMART_NEGATION_TARGETS = 2
+
+
 class ComparisonValidator[T: (pd.Series[float], pd.DataFrame, pd.Index)](
   NumericValidator[T], ABC
 ):
+  """Compare values against a scalar, or chain-compare DataFrame columns.
+
+  ``Gt(0)`` checks every value is ``> 0``. ``Gt("a", "b", "c")`` checks
+  ``a > b`` and ``b > c`` row by row.
+  """
+
   __slots__ = ("value",)
   value: float | None
-  op_str: str
+  op_str: ClassVar[str]
+  numeric_only: ClassVar[bool] = True
 
   @overload
-  def __init__(self, target: float, /) -> None: ...
+  def __init__(self, value: float, /) -> None: ...
 
   @overload
-  def __init__(self, target: str, versus: str, /, *extra_targets: str) -> None: ...
+  def __init__(self, column: str, other: str, /, *more_columns: str) -> None: ...
 
-  def __init__(self, target: str | float, *args: str) -> None:
+  def __init__(self, *args: object) -> None:
     super().__init__()
-    if args:
-      self.targets = (str(target), *args)
+    name = type(self).__name__
+    if not args:
+      raise TypeError(f"{name}() needs a value, or two or more column names")
+    if len(args) > 1:
+      if not all(isinstance(a, str) for a in args):
+        raise TypeError(
+          f"{name}({', '.join(map(repr, args))}): the multi-argument form "
+          + "compares columns and takes column names only"
+        )
+      self.targets = cast("tuple[str, ...]", args)
       self.value = None
-    else:
-      self.value = float(target)
-      self.targets = None
+      return
+
+    (value,) = args
+    if self.numeric_only:
+      if isinstance(value, str):
+        raise TypeError(
+          f"{name}({value!r}): to compare columns pass two or more column "
+          + f"names, e.g. {name}({value!r}, 'other')"
+        )
+      if not _is_real_number(value):
+        raise TypeError(f"{name}() expects a real number, got {type(value).__name__}")
+      value = float(cast("float", value))
+    self.value = cast("float", value)
+    self.targets = None
 
   @property
   @override
   def numba_supported(self) -> bool:
-    return True
+    return self.targets is not None or _is_real_number(self.value)
 
   def _compare(self, a: NumericType, b: NumericType) -> BooleanResult:
-    raise NotImplementedError
+    return cast("BooleanResult", _OPERATORS[self.op_str](a, b))
+
+  @override
+  def _validate_range(self, start: int, stop: int, step: int, length: int) -> bool:
+    if length == 0:
+      return True
+    last = start + (length - 1) * step
+    return bool(self._compare(start, self.value)) and bool(  # pyright: ignore[reportArgumentType]
+      self._compare(last, self.value)  # pyright: ignore[reportArgumentType]
+    )
+
+  @override
+  def build_numba_expr(
+    self,
+    target: str,
+    parts: list[str],
+    arr_name: str = "arr",
+    is_range_index: bool = False,
+  ) -> None:
+    if not _is_real_number(self.value):
+      raise TypeError(f"Numba acceleration needs a numeric value, got {self.value!r}")
+    parts.append(f"({target} {self.op_str} {self.value!r})")
 
   @override
   def _get_mask_numpy(self, data: npt.NDArray[np.floating]) -> npt.NDArray[np.bool_]:
     if self.targets is None:
-      if self.value is None:
-        raise RuntimeError("Scalar comparison requires a value")
-      res = self._compare(data, self.value)
-      return cast("npt.NDArray[np.bool_]", res)
+      return cast("npt.NDArray[np.bool_]", self._compare(data, self.value))  # pyright: ignore[reportArgumentType]
     raise NotImplementedError("N-ary comparison uses validate override")
 
   @override
@@ -198,328 +267,191 @@ class ComparisonValidator[T: (pd.Series[float], pd.DataFrame, pd.Index)](
   ) -> None:
     """Build column-mode Numba expression for multi-column comparison.
 
-    For Ge['a', 'b'], generates: (arr[i] >= arr[i + n_rows * 1])
-    For Ge['a', 'b', 'c'], generates: (arr[i] >= arr[i + n_rows * 1]) and (arr[i + n_rows * 1] >= arr[i + n_rows * 2])
+    For Ge('a', 'b'), generates: (arr[i] >= arr[i + n_rows * 1])
     """
     if self.targets is None:
-      # Scalar mode - use regular expression
-      parts.append(f"({arr_name}[{idx_name}] {self.op_str} {self.value})")
+      parts.append(f"({arr_name}[{idx_name}] {self.op_str} {self.value!r})")
       return
-
-    # Multi-column mode: generate chained comparison expressions
-    # ctx.col_map maps column name to column index
 
     parts.append("(")
     for i in range(1, len(self.targets)):
       if i > 1:
         parts.append(" and ")
-      col_a = self.targets[i - 1]
-      col_b = self.targets[i]
-      offset_a = ctx.col_offset(col_a)
-      offset_b = ctx.col_offset(col_b)
+      offset_a = ctx.col_offset(self.targets[i - 1])
+      offset_b = ctx.col_offset(self.targets[i])
       parts.append(
         f"({arr_name}[{idx_name}{offset_a}] {self.op_str} {arr_name}[{idx_name}{offset_b}])"
       )
     parts.append(")")
 
   @override
-  def validate(self, data: T, context: ValidationContext) -> ValidationResult:  # noqa: PLR0911
+  def validate(self, data: T, context: ValidationContext) -> ValidationResult:
     if self.targets is None:
       return super().validate(data, context)
 
     if not isinstance(data, pd.DataFrame):
       return ValidationResult(
-        success=False,
-        message=f"{self.__class__.__name__} multi-column requires a DataFrame",
+        success=False, message=f"{self} compares columns and requires a DataFrame"
       )
 
-    # Check if columns exist
     missing = [t for t in self.targets if t not in data.columns]
     if missing:
-      return ValidationResult(success=False, message=f"Missing columns: {missing}")
+      return ValidationResult(
+        success=False, message=f"Missing columns {missing} for {self}"
+      )
 
-    # Try Numba acceleration for column-mode validation
     cfg = get_config()
     n_rows = len(data)
-
     if cfg.use_numba and n_rows >= cfg.numba_threshold:
-      try:
-        # Build column map using actual column positions in the DataFrame
-        # This avoids copying the DataFrame - we use the original raveled data
-        cols_list = list(data.columns)
-        col_map = {col: cols_list.index(col) for col in self.targets}
-        success, mask = run_numba_validation_column_mode(
-          data, [self], col_map, n_rows, cache_obj=self
-        )
-        if success:
-          return SUCCESS
-        if mask is not None:
-          pd_mask: pd.Series[bool] = pd.Series(mask, index=data.index, copy=False)
-          return ValidationResult(success=False, message=str(self), mask=pd_mask)
-        # Fall through to pandas path if mask not available
-      except (
-        RuntimeError,
-        ValueError,
-        TypeError,
-        ImportError,
-        AttributeError,
-      ):
-        pass  # Fall through to pandas path
+      res = self._validate_columns_numba(data, n_rows)
+      if res is not None:
+        return res
 
-    # Fallback: N-ary comparison with pandas
     # Ge("a", "b", "c") validates a >= b AND b >= c
     mask_result: pd.Series[bool] = pd.Series(True, index=data.index)
     for i in range(1, len(self.targets)):
-      res = self._compare(data[self.targets[i - 1]], data[self.targets[i]])
-      mask_result &= res
+      mask_result &= self._compare(data[self.targets[i - 1]], data[self.targets[i]])  # pyright: ignore[reportArgumentType]
 
     if bool(mask_result.all()):
       return SUCCESS
-
     return ValidationResult(success=False, message=str(self), mask=mask_result)
+
+  def _validate_columns_numba(
+    self, data: pd.DataFrame, n_rows: int
+  ) -> ValidationResult | None:
+    assert self.targets is not None  # noqa: S101
+    try:
+      cols_list = list(data.columns)
+      col_map = {col: cols_list.index(col) for col in self.targets}
+      success, mask = run_numba_validation_column_mode(
+        data, [self], col_map, n_rows, cache_obj=self
+      )
+    except (
+      RuntimeError,
+      ValueError,
+      TypeError,
+      ImportError,
+      AttributeError,
+      NotImplementedError,
+    ):
+      return None
+    if success:
+      return SUCCESS
+    if mask is None:
+      return ValidationResult(success=False, message=str(self))
+    pd_mask: pd.Series[bool] = pd.Series(mask, index=data.index, copy=False)
+    return ValidationResult(success=False, message=str(self), mask=pd_mask)
+
+  def _negated[V: ComparisonValidator[Any]](self, cls: type[V]) -> V | BaseValidator[T]:
+    if self.targets is None:
+      return cls(self.value)
+    if len(self.targets) == MAX_SMART_NEGATION_TARGETS:
+      return cls(*self.targets)
+    return super().negate()
 
   @override
   def __str__(self) -> str:
+    name = type(self).__name__
     if self.targets is None:
-      return f"{self.op_str}{self.value}"
-    return f"{self.__class__.__name__}({', '.join(map(repr, self.targets))})"
-
-
-# Max targets for smart negation of N-ary comparisons
-MAX_SMART_NEGATION_TARGETS = 2
+      return f"{name}({format_number(self.value)})"
+    return f"{name}({', '.join(map(repr, self.targets))})"
 
 
 class Gt[T: (pd.Series[float], pd.DataFrame, pd.Index)](ComparisonValidator[T]):
+  """All values ``> value`` (or ``col1 > col2 > ...``)."""
+
   __slots__ = ()
   op_str = ">"
 
   @override
-  def _validate_range(self, start: int, stop: int, step: int, length: int) -> bool:
-    if length == 0:
-      return True
-    last = start + (length - 1) * step
-    return (start > self.value) and (last > self.value)  # pyright: ignore[reportOperatorIssue]
-
-  @override
-  def build_numba_expr(
-    self,
-    target: str,
-    parts: list[str],
-    arr_name: str = "arr",
-    is_range_index: bool = False,
-  ) -> None:
-    parts.append(f"({target} > {self.value})")
-
-  @override
-  def _compare(self, a: NumericType, b: NumericType) -> BooleanResult:
-    return a > b
-
-  @override
-  def negate(self) -> Le[T]:
-    if self.targets is None:
-      return Le(self.value)
-    if len(self.targets) == MAX_SMART_NEGATION_TARGETS:
-      return Le(*self.targets)
-    return cast("Le[T]", super().negate())
+  def negate(self) -> BaseValidator[T]:
+    return self._negated(Le)
 
 
 class Ge[T: (pd.Series[float], pd.DataFrame, pd.Index)](ComparisonValidator[T]):
+  """All values ``>= value`` (or ``col1 >= col2 >= ...``)."""
+
   __slots__ = ()
   op_str = ">="
 
   @override
-  def _validate_range(self, start: int, stop: int, step: int, length: int) -> bool:
-    if length == 0:
-      return True
-    last = start + (length - 1) * step
-    return (start >= self.value) and (last >= self.value)  # pyright: ignore[reportOperatorIssue]
-
-  @override
-  def build_numba_expr(
-    self,
-    target: str,
-    parts: list[str],
-    arr_name: str = "arr",
-    is_range_index: bool = False,
-  ) -> None:
-    parts.append(f"({target} >= {self.value})")
-
-  @override
-  def _compare(self, a: NumericType, b: NumericType) -> BooleanResult:
-    return a >= b
-
-  @override
-  def negate(self) -> Lt[T]:
-    if self.targets is None:
-      return Lt(self.value)
-    if len(self.targets) == MAX_SMART_NEGATION_TARGETS:
-      return Lt(*self.targets)
-    return cast("Lt[T]", super().negate())
+  def negate(self) -> BaseValidator[T]:
+    return self._negated(Lt)
 
 
 class Lt[T: (pd.Series[float], pd.DataFrame, pd.Index)](ComparisonValidator[T]):
+  """All values ``< value`` (or ``col1 < col2 < ...``)."""
+
   __slots__ = ()
   op_str = "<"
 
   @override
-  def _validate_range(self, start: int, stop: int, step: int, length: int) -> bool:
-    if length == 0:
-      return True
-    last = start + (length - 1) * step
-    return (start < self.value) and (last < self.value)  # pyright: ignore[reportOperatorIssue]
-
-  @override
-  def build_numba_expr(
-    self,
-    target: str,
-    parts: list[str],
-    arr_name: str = "arr",
-    is_range_index: bool = False,
-  ) -> None:
-    parts.append(f"({target} < {self.value})")
-
-  @override
-  def _compare(self, a: NumericType, b: NumericType) -> BooleanResult:
-    return a < b
-
-  @override
-  def negate(self) -> Ge[T]:
-    if self.targets is None:
-      return Ge(self.value)
-    if len(self.targets) == MAX_SMART_NEGATION_TARGETS:
-      return Ge(*self.targets)
-    return cast("Ge[T]", super().negate())
+  def negate(self) -> BaseValidator[T]:
+    return self._negated(Ge)
 
 
 class Le[T: (pd.Series[float], pd.DataFrame, pd.Index)](ComparisonValidator[T]):
+  """All values ``<= value`` (or ``col1 <= col2 <= ...``)."""
+
   __slots__ = ()
   op_str = "<="
 
   @override
-  def _validate_range(self, start: int, stop: int, step: int, length: int) -> bool:
-    if length == 0:
-      return True
-    last = start + (length - 1) * step
-    return (start <= self.value) and (last <= self.value)  # pyright: ignore[reportOperatorIssue]
-
-  @override
-  def build_numba_expr(
-    self,
-    target: str,
-    parts: list[str],
-    arr_name: str = "arr",
-    is_range_index: bool = False,
-  ) -> None:
-    parts.append(f"({target} <= {self.value})")
-
-  @override
-  def _compare(self, a: NumericType, b: NumericType) -> BooleanResult:
-    return a <= b
-
-  @override
-  def negate(self) -> Gt[T]:
-    if self.targets is None:
-      return Gt(self.value)
-    if len(self.targets) == MAX_SMART_NEGATION_TARGETS:
-      return Gt(*self.targets)
-    return cast("Gt[T]", super().negate())
+  def negate(self) -> BaseValidator[T]:
+    return self._negated(Gt)
 
 
-class Eq[T: (pd.Series[float], pd.DataFrame, pd.Index)](NumericValidator[T]):
-  __slots__ = ("value",)
+class Eq[T: (pd.Series[float], pd.DataFrame, pd.Index)](ComparisonValidator[T]):
+  """All values ``== value`` (any type), or ``col1 == col2 == ...``."""
 
-  def __init__(self, value: object, /) -> None:
-    super().__init__()
-    self.value = value
+  __slots__ = ()
+  op_str = "=="
+  numeric_only = False
 
   @override
   def _validate_range(self, start: int, stop: int, step: int, length: int) -> bool:
     if length == 0:
       return True
-    if not isinstance(self.value, (int, float)):
+    if not _is_real_number(self.value):
       return False
-    return length == 1 and start == self.value
-
-  @property
-  @override
-  def numba_supported(self) -> bool:
-    return True
+    return (length == 1 or step == 0) and start == self.value
 
   @override
-  def build_numba_expr(
-    self,
-    target: str,
-    parts: list[str],
-    arr_name: str = "arr",
-    is_range_index: bool = False,
-  ) -> None:
-    if not isinstance(self.value, (int, float, bool, np.number)):
-      raise TypeError(
-        f"Numba acceleration only supports numeric values, got {type(self.value)}"
-      )
-    parts.append(f"({target} == {self.value!r})")
-
-  @override
-  def _get_mask_numpy(self, data: npt.NDArray[np.floating]) -> npt.NDArray[np.bool_]:
-    return data == self.value
-
-  @override
-  def negate(self) -> Ne[T]:
-    return Ne(self.value)
-
-  @override
-  def __str__(self) -> str:
-    return f"=={self.value}"
+  def negate(self) -> BaseValidator[T]:
+    return self._negated(Ne)
 
 
-class Ne[T: (pd.Series[float], pd.DataFrame, pd.Index)](NumericValidator[T]):
-  __slots__ = ("value",)
+class Ne[T: (pd.Series[float], pd.DataFrame, pd.Index)](ComparisonValidator[T]):
+  """All values ``!= value`` (any type), or ``col1 != col2 != ...``."""
 
-  def __init__(self, value: object, /) -> None:
-    super().__init__()
-    self.value = value
+  __slots__ = ()
+  op_str = "!="
+  numeric_only = False
 
   @override
   def _validate_range(self, start: int, stop: int, step: int, length: int) -> bool:
-    if length == 0:
+    if length == 0 or not _is_real_number(self.value):
       return True
+    value = cast("float", self.value)
     last = start + (length - 1) * step
-    if not isinstance(self.value, (int, float)):
+    lo, hi = min(start, last), max(start, last)
+    if not lo <= value <= hi:
       return True
-    return (start > self.value and last > self.value) or (
-      start < self.value and last < self.value
-    )
-
-  @property
-  @override
-  def numba_supported(self) -> bool:
-    return True
+    return step == 0 or (value - start) % step != 0
 
   @override
-  def build_numba_expr(
-    self,
-    target: str,
-    parts: list[str],
-    arr_name: str = "arr",
-    is_range_index: bool = False,
-  ) -> None:
-    if not isinstance(self.value, (int, float, bool, np.number)):
-      raise TypeError(
-        f"Numba acceleration only supports numeric values, got {type(self.value)}"
-      )
-    parts.append(f"({target} != {self.value!r})")
+  def negate(self) -> BaseValidator[T]:
+    return self._negated(Eq)
 
-  @override
-  def _get_mask_numpy(self, data: npt.NDArray[np.floating]) -> npt.NDArray[np.bool_]:
-    return data != self.value
 
-  @override
-  def negate(self) -> Eq[T]:
-    return Eq(self.value)
-
-  @override
-  def __str__(self) -> str:
-    return f"!={self.value}"
+_OPERATORS: dict[str, Callable[[object, object], object]] = {
+  ">": operator.gt,
+  ">=": operator.ge,
+  "<": operator.lt,
+  "<=": operator.le,
+  "==": operator.eq,
+  "!=": operator.ne,
+}
 
 
 class IsNaN[T: (pd.Series[float], pd.DataFrame, pd.Index)](NumericValidator[T]):
