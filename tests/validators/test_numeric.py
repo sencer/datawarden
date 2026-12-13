@@ -3,6 +3,7 @@ import pandas as pd
 import pytest
 
 from datawarden.context import ValidationContext
+from datawarden.validators.base import Not
 from datawarden.validators.numeric import (
   Eq,
   Finite,
@@ -32,7 +33,7 @@ CTX = ValidationContext(root_data=None)
     (Lt(0), pd.Series([1, 0, -1, np.nan]), [False, False, True, False]),
     (Le(0), pd.Series([1, 0, -1, np.nan]), [False, True, True, False]),
     (Eq(5), pd.Series([5, 4, 5.0, np.nan]), [True, False, True, False]),
-    (Ne(5), pd.Series([5, 4, 5.0, np.nan]), [False, True, False, True]),
+    (Ne(5), pd.Series([5, 4, 5.0, np.nan]), [False, True, False, False]),
     (IsNaN(), pd.Series([1, np.nan, None]), [False, True, True]),
     (NotNaN(), pd.Series([1, np.nan, None]), [True, False, False]),
     (Positive(), pd.Series([1, 0, -1, np.nan]), [True, False, False, False]),
@@ -89,15 +90,15 @@ def test_one_of():
   res = OneOf(1, 3).validate(s, CTX)
   pd.testing.assert_series_equal(res.mask, pd.Series([True, False, True, False]))
 
-  # Negation
+  # Negation (NaN still fails natural negation)
   res = OneOf(1, 3).negate().validate(s, CTX)
-  pd.testing.assert_series_equal(res.mask, pd.Series([False, True, False, True]))
+  pd.testing.assert_series_equal(res.mask, pd.Series([False, True, False, False]))
 
 
 def test_not_one_of():
   s = pd.Series([1, 2, 3, np.nan])
   res = NotOneOf(1, 3).validate(s, CTX)
-  pd.testing.assert_series_equal(res.mask, pd.Series([False, True, False, True]))
+  pd.testing.assert_series_equal(res.mask, pd.Series([False, True, False, False]))
 
 
 def test_numeric_validators_dataframe():
@@ -110,12 +111,17 @@ def test_numeric_validators_dataframe():
   )
 
 
-def test_finite_negation_matches_non_finite_values() -> None:
-  res = (~Finite()).validate(pd.Series([1.0, np.inf, -np.inf, np.nan]), CTX)
+def test_finite_and_infinite_negate_to_each_other_and_reject_nan() -> None:
+  data = pd.Series([1.0, np.inf, -np.inf, np.nan])
+  assert ~Finite() == Infinite()
+  assert ~Infinite() == Finite()
 
-  assert not res.success
+  res = (~Finite()).validate(data, CTX)
   pd.testing.assert_series_equal(
-    res.mask,
-    pd.Series([False, True, True, True]),
-    check_names=False,
+    res.mask, pd.Series([False, True, True, False]), check_names=False
+  )
+  # The literal complement still accepts NaN.
+  res = Not(Finite()).validate(data, CTX)
+  pd.testing.assert_series_equal(
+    res.mask, pd.Series([False, True, True, True]), check_names=False
   )

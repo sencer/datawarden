@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import datetime
+import math
 import operator
 from typing import TYPE_CHECKING, Any, ClassVar, cast, overload, override
 
@@ -9,7 +11,13 @@ import pandas as pd
 
 from ..backends.numba import run_numba_validation, run_numba_validation_column_mode
 from ..config import get_config
-from .base import SUCCESS, BaseValidator, Or, Priority, ValidationResult
+from .base import (
+  SUCCESS,
+  BaseValidator,
+  Priority,
+  ValidationResult,
+  mask_to_pandas,
+)
 
 if TYPE_CHECKING:
   from collections.abc import Callable, Sequence
@@ -26,7 +34,7 @@ if TYPE_CHECKING:
 class NumericValidator[T: (pd.Series[float], pd.DataFrame, pd.Index)](
   BaseValidator[T], ABC
 ):
-  __slots__ = ("targets",)
+  __slots__ = ("_pandas_ops", "targets")
   priority = Priority.VECTORIZED
 
   def __init__(
@@ -34,6 +42,14 @@ class NumericValidator[T: (pd.Series[float], pd.DataFrame, pd.Index)](
   ) -> None:
     super().__init__(name)
     self.targets = targets
+    # Whether masks are computed with pandas operators (datetime-like bounds)
+    # instead of NumPy / Numba. Fixed at construction: read on the hot path.
+    self._pandas_ops = False
+
+  @property
+  @override
+  def row_wise(self) -> bool:
+    return True
 
   @abstractmethod
   def _validate_range(self, start: int, stop: int, step: int, length: int) -> bool:
@@ -70,19 +86,8 @@ class NumericValidator[T: (pd.Series[float], pd.DataFrame, pd.Index)](
   def _build_error_mask[T: (pd.Series[float], pd.DataFrame, pd.Index)](
     data: T, mask: npt.NDArray[np.bool_]
   ) -> pd.Series[bool] | pd.DataFrame | None:
-    # On failure, we might want a Pandas mask for better error reporting
-    if isinstance(data, pd.Series):
-      return pd.Series(mask, index=data.index, copy=False)
-
-    if isinstance(data, pd.DataFrame):
-      # If mask is 1D and data is 2D, we might need to reshape it
-      if mask.ndim == 1 and mask.size == data.size:
-        mask = mask.reshape(data.shape, order="F")
-      return pd.DataFrame(mask, index=data.index, columns=data.columns, copy=False)
-
-    if isinstance(data, pd.Index):
-      return pd.Series(mask, index=data, copy=False)
-
+    if isinstance(data, (pd.Series, pd.DataFrame, pd.Index)):
+      return mask_to_pandas(data, mask)
     return None
 
   def _validate_range_index(self, data: pd.RangeIndex) -> ValidationResult | None:
@@ -133,17 +138,37 @@ class NumericValidator[T: (pd.Series[float], pd.DataFrame, pd.Index)](
         success=False, message=str(self), mask=self._build_error_mask(data, mask)
       )
     except (AttributeError, NotImplementedError, TypeError, ValueError) as e:
-      dtype = getattr(data, "dtype", None) or getattr(data, "dtypes", "?")
-      if isinstance(dtype, pd.Series):
-        dtype = ", ".join(sorted({str(d) for d in dtype}))
-      return ValidationResult(
-        success=False,
-        message=f"{self} cannot be applied to data of dtype {dtype} ({e})",
-      )
+      return self._dtype_failure(data, e)
+
+  def _dtype_failure(self, data: T, error: Exception) -> ValidationResult:
+    dtype = getattr(data, "dtype", None) or getattr(data, "dtypes", "?")
+    if isinstance(dtype, pd.Series):
+      dtype = ", ".join(sorted({str(d) for d in dtype}))
+    return ValidationResult(
+      success=False,
+      message=f"{self}: cannot be applied to data of dtype {dtype} ({error})",
+    )
+
+  def _get_mask_pandas(self, data: T) -> npt.NDArray[np.bool_]:
+    """Boolean mask computed on the pandas object itself (see ``_pandas_ops``)."""
+    raise NotImplementedError
+
+  def _validate_pandas(self, data: T) -> ValidationResult:
+    try:
+      mask = self._get_mask_pandas(data)
+    except (TypeError, ValueError) as e:
+      return self._dtype_failure(data, e)
+    if mask.all():
+      return SUCCESS
+    return ValidationResult(
+      success=False, message=str(self), mask=mask_to_pandas(data, mask)
+    )
 
   @override
   def validate(self, data: T, context: ValidationContext) -> ValidationResult:
     del context
+    if self._pandas_ops:
+      return self._validate_pandas(data)
     if isinstance(data, pd.RangeIndex):
       res = self._validate_range_index(data)
       if res is not None:
@@ -157,16 +182,49 @@ class NumericValidator[T: (pd.Series[float], pd.DataFrame, pd.Index)](
 
 
 def format_number(value: object) -> str:
-  """Format numbers compactly for messages: 0.0 -> '0', 0.5 -> '0.5'."""
+  """Format values as code for messages: 0.0 -> '0', 0.5 -> '0.5', 'a' -> "'a'"."""
   if isinstance(value, float) and value.is_integer() and abs(value) < 1e15:  # noqa: PLR2004
     return str(int(value))
-  return repr(value) if isinstance(value, str) else str(value)
+  if isinstance(value, (str, pd.Timestamp, pd.Timedelta)):
+    return repr(value)
+  return str(value)
 
 
-def _is_real_number(value: object) -> bool:
+def as_temporal(value: object, owner: str) -> pd.Timestamp | pd.Timedelta | None:
+  """Normalize a datetime-like value to ``pd.Timestamp`` / ``pd.Timedelta``.
+
+  Returns ``None`` when ``value`` is not datetime-like.
+  """
+  result: pd.Timestamp | pd.Timedelta
+  if isinstance(value, (datetime.timedelta, np.timedelta64)):
+    result = pd.Timedelta(value)
+  elif isinstance(value, (datetime.date, np.datetime64)):
+    result = pd.Timestamp(value)
+  else:
+    return None
+  if pd.isna(result):
+    raise ValueError(f"{owner}() value must not be NaT")
+  return result
+
+
+def is_temporal(value: object) -> bool:
+  return isinstance(value, (pd.Timestamp, pd.Timedelta))
+
+
+def is_real_number(value: object) -> bool:
   return isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(
     value, (bool, np.bool_)
   )
+
+
+def _isna_mask(data: npt.NDArray[Any]) -> npt.NDArray[np.bool_]:
+  """Boolean array of missing values across float, int, datetime, object, etc."""
+  kind = data.dtype.kind
+  if kind == "f":
+    return np.isnan(data)
+  if kind in "iu":
+    return np.zeros(data.shape, dtype=np.bool_)
+  return np.asarray(pd.isna(data), dtype=np.bool_)
 
 
 # Max targets for smart negation of N-ary comparisons
@@ -179,11 +237,12 @@ class ComparisonValidator[T: (pd.Series[float], pd.DataFrame, pd.Index)](
   """Compare values against a scalar, or chain-compare DataFrame columns.
 
   ``Gt(0)`` checks every value is ``> 0``. ``Gt("a", "b", "c")`` checks
-  ``a > b`` and ``b > c`` row by row.
+  ``a > b`` and ``b > c`` row by row. The value may also be datetime-like:
+  ``Ge(pd.Timestamp("2020-01-01"))``, ``Le(pd.Timedelta("1h"))``.
   """
 
   __slots__ = ("value",)
-  value: float | None
+  value: float | pd.Timestamp | pd.Timedelta | None
   op_str: ClassVar[str]
   numeric_only: ClassVar[bool] = True
 
@@ -209,25 +268,42 @@ class ComparisonValidator[T: (pd.Series[float], pd.DataFrame, pd.Index)](
       return
 
     (value,) = args
+    self.targets = None
+    real = is_real_number(value)
+    if not real and (temporal := as_temporal(value, name)) is not None:
+      self.value = temporal
+      self._pandas_ops = True
+      return
     if self.numeric_only:
       if isinstance(value, str):
         raise TypeError(
           f"{name}({value!r}): to compare columns pass two or more column "
           + f"names, e.g. {name}({value!r}, 'other')"
         )
-      if not _is_real_number(value):
-        raise TypeError(f"{name}() expects a real number, got {type(value).__name__}")
+      if not real:
+        raise TypeError(
+          f"{name}() expects a real number, Timestamp or Timedelta, "
+          + f"got {type(value).__name__}"
+        )
       value = float(cast("float", value))
-    self.value = cast("float", value)
-    self.targets = None
+    if isinstance(value, (float, np.floating)) and math.isnan(float(value)):
+      raise ValueError(f"{name}() value must not be NaN; use IsNaN or NotNaN")
+    self.value = cast("float", value)  # any value for Eq / Ne
 
   @property
   @override
   def numba_supported(self) -> bool:
-    return self.targets is not None or _is_real_number(self.value)
+    return self.targets is not None or is_real_number(self.value)
 
   def _compare(self, a: NumericType, b: NumericType) -> BooleanResult:
     return cast("BooleanResult", _OPERATORS[self.op_str](a, b))
+
+  @override
+  def _get_mask_pandas(self, data: T) -> npt.NDArray[np.bool_]:
+    mask = np.asarray(self._compare(data, self.value), dtype=np.bool_)  # pyright: ignore[reportArgumentType]
+    if self.op_str == "!=":  # NaT != x is True in pandas; missing values fail
+      mask &= ~np.asarray(pd.isna(data), dtype=np.bool_)
+    return mask
 
   @override
   def _validate_range(self, start: int, stop: int, step: int, length: int) -> bool:
@@ -246,15 +322,15 @@ class ComparisonValidator[T: (pd.Series[float], pd.DataFrame, pd.Index)](
     arr_name: str = "arr",
     is_range_index: bool = False,
   ) -> None:
-    if not _is_real_number(self.value):
+    if not is_real_number(self.value):
       raise TypeError(f"Numba acceleration needs a numeric value, got {self.value!r}")
     parts.append(f"({target} {self.op_str} {self.value!r})")
 
   @override
   def _get_mask_numpy(self, data: npt.NDArray[np.floating]) -> npt.NDArray[np.bool_]:
-    if self.targets is None:
+    if self.targets is None and not self._pandas_ops:
       return cast("npt.NDArray[np.bool_]", self._compare(data, self.value))  # pyright: ignore[reportArgumentType]
-    raise NotImplementedError("N-ary comparison uses validate override")
+    raise NotImplementedError("column and datetime comparisons use pandas")
 
   @override
   def build_numba_expr_column_mode(
@@ -291,13 +367,13 @@ class ComparisonValidator[T: (pd.Series[float], pd.DataFrame, pd.Index)](
 
     if not isinstance(data, pd.DataFrame):
       return ValidationResult(
-        success=False, message=f"{self} compares columns and requires a DataFrame"
+        success=False, message=f"{self}: compares columns and requires a DataFrame"
       )
 
     missing = [t for t in self.targets if t not in data.columns]
     if missing:
       return ValidationResult(
-        success=False, message=f"Missing columns {missing} for {self}"
+        success=False, message=f"{self}: missing columns {missing}"
       )
 
     cfg = get_config()
@@ -308,13 +384,18 @@ class ComparisonValidator[T: (pd.Series[float], pd.DataFrame, pd.Index)](
         return res
 
     # Ge("a", "b", "c") validates a >= b AND b >= c
-    mask_result: pd.Series[bool] = pd.Series(True, index=data.index)
-    for i in range(1, len(self.targets)):
-      mask_result &= self._compare(data[self.targets[i - 1]], data[self.targets[i]])  # pyright: ignore[reportArgumentType]
+    mask_result = self._compare_columns(data)
 
     if bool(mask_result.all()):
       return SUCCESS
     return ValidationResult(success=False, message=str(self), mask=mask_result)
+
+  def _compare_columns(self, data: pd.DataFrame) -> pd.Series[bool]:
+    assert self.targets is not None  # noqa: S101
+    mask_result: pd.Series[bool] = pd.Series(True, index=data.index)
+    for i in range(1, len(self.targets)):
+      mask_result &= self._compare(data[self.targets[i - 1]], data[self.targets[i]])  # pyright: ignore[reportArgumentType]
+    return mask_result
 
   def _validate_columns_numba(
     self, data: pd.DataFrame, n_rows: int
@@ -412,7 +493,7 @@ class Eq[T: (pd.Series[float], pd.DataFrame, pd.Index)](ComparisonValidator[T]):
   def _validate_range(self, start: int, stop: int, step: int, length: int) -> bool:
     if length == 0:
       return True
-    if not _is_real_number(self.value):
+    if not is_real_number(self.value):
       return False
     return (length == 1 or step == 0) and start == self.value
 
@@ -422,15 +503,63 @@ class Eq[T: (pd.Series[float], pd.DataFrame, pd.Index)](ComparisonValidator[T]):
 
 
 class Ne[T: (pd.Series[float], pd.DataFrame, pd.Index)](ComparisonValidator[T]):
-  """All values ``!= value`` (any type), or ``col1 != col2 != ...``."""
+  """All values ``!= value`` (any type), or ``col1 != col2 != ...`` (NaN fails)."""
 
   __slots__ = ()
   op_str = "!="
   numeric_only = False
 
   @override
+  def build_numba_expr(
+    self,
+    target: str,
+    parts: list[str],
+    arr_name: str = "arr",
+    is_range_index: bool = False,
+  ) -> None:
+    if not is_real_number(self.value):
+      raise TypeError(f"Numba acceleration needs a numeric value, got {self.value!r}")
+    parts.append(f"(({target} != {self.value!r}) and (not np.isnan({target})))")
+
+  @override
+  def build_numba_expr_column_mode(
+    self,
+    arr_name: str,
+    idx_name: str,
+    ctx: NumbaContext,
+    parts: list[str],
+    is_range_index: bool = False,
+  ) -> None:
+    if self.targets is None:
+      elem = f"{arr_name}[{idx_name}]"
+      parts.append(f"(({elem} != {self.value!r}) and (not np.isnan({elem})))")
+      return
+    parts.append("(")
+    for i in range(1, len(self.targets)):
+      if i > 1:
+        parts.append(" and ")
+      a = f"{arr_name}[{idx_name}{ctx.col_offset(self.targets[i - 1])}]"
+      b = f"{arr_name}[{idx_name}{ctx.col_offset(self.targets[i])}]"
+      parts.append(f"(({a} != {b}) and (not np.isnan({a})) and (not np.isnan({b})))")
+    parts.append(")")
+
+  @override
+  def _get_mask_numpy(self, data: npt.NDArray[np.floating]) -> npt.NDArray[np.bool_]:
+    if self.targets is None and not self._pandas_ops:
+      return cast("npt.NDArray[np.bool_]", (data != self.value) & ~_isna_mask(data))
+    raise NotImplementedError("column and datetime comparisons use pandas")
+
+  @override
+  def _compare_columns(self, data: pd.DataFrame) -> pd.Series[bool]:
+    assert self.targets is not None  # noqa: S101
+    mask_result = super()._compare_columns(data)
+    for col in self.targets:
+      mask_result &= data[col].notna()
+    return mask_result
+
+  @override
   def _validate_range(self, start: int, stop: int, step: int, length: int) -> bool:
-    if length == 0 or not _is_real_number(self.value):
+    if length == 0 or not is_real_number(self.value):
       return True
     value = cast("float", self.value)
     last = start + (length - 1) * step
@@ -478,7 +607,7 @@ class IsNaN[T: (pd.Series[float], pd.DataFrame, pd.Index)](NumericValidator[T]):
 
   @override
   def _get_mask_numpy(self, data: npt.NDArray[np.floating]) -> npt.NDArray[np.bool_]:
-    return np.isnan(data)
+    return _isna_mask(data)
 
   @override
   def __str__(self) -> str:
@@ -513,8 +642,7 @@ class NotNaN[T: (pd.Series[float], pd.DataFrame, pd.Index)](NumericValidator[T])
 
   @override
   def _get_mask_numpy(self, data: npt.NDArray[np.floating]) -> npt.NDArray[np.bool_]:
-    # np.isnan is faster than pd.notna for numpy arrays
-    return ~np.isnan(data)
+    return ~_isna_mask(data)
 
   @override
   def negate(self) -> NumericValidator[T]:
@@ -523,10 +651,6 @@ class NotNaN[T: (pd.Series[float], pd.DataFrame, pd.Index)](NumericValidator[T])
   @override
   def __str__(self) -> str:
     return "NotNaN"
-
-
-# Aliases for v1 compatibility
-NotIsNaN = NotNaN
 
 
 class Positive[T: (pd.Series[float], pd.DataFrame, pd.Index)](Gt[T]):
@@ -620,8 +744,9 @@ class Finite[T: (pd.Series[float], pd.DataFrame, pd.Index)](NumericValidator[T])
     return "Finite"
 
   @override
-  def negate(self) -> BaseValidator[T]:
-    return Or(Infinite(), IsNaN())
+  def negate(self) -> Infinite[T]:
+    # Natural negations keep rejecting NaN; `Not(Finite)` also accepts it.
+    return Infinite()
 
 
 class Infinite[T: (pd.Series[float], pd.DataFrame, pd.Index)](NumericValidator[T]):
@@ -655,7 +780,5 @@ class Infinite[T: (pd.Series[float], pd.DataFrame, pd.Index)](NumericValidator[T
     return "Infinite"
 
   @override
-  def negate(self) -> BaseValidator[T]:
-    # Negation of Infinite is Finite OR NaN?
-    # Usually Not(Infinite) is easier.
-    return super().negate()
+  def negate(self) -> Finite[T]:
+    return Finite()

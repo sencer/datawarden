@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import atexit
 import concurrent.futures
 from contextlib import suppress
@@ -50,9 +51,12 @@ from .validators import (
   Priority,
   ValidationResult,
 )
+from .validators.base import ensure_instance, wrap_message
+from .validators.numeric import is_real_number
 
 if TYPE_CHECKING:
   from collections.abc import Awaitable, Callable, Coroutine, Mapping
+  from contextlib import AbstractContextManager
 
   import numpy.typing as npt
 
@@ -65,6 +69,37 @@ NUMBA_FUSION_THRESHOLD = 2
 _PANDAS_TYPES = (pd.Series, pd.DataFrame, pd.Index)
 
 type Failures = dict[str, list[ValidationResult]]
+
+# Copy-on-Write is always on from pandas 3 (and the option is deprecated there).
+_COW_ALWAYS_ON = int(pd.__version__.split(".", 1)[0]) >= 3  # noqa: PLR2004
+
+
+def _needs_cow(cfg: Config) -> bool:
+  """Whether to validate under ``pd.option_context("mode.copy_on_write", True)``.
+
+  Callers branch on this rather than always entering a context: validation is
+  on every call's hot path.
+  """
+  return cfg.enforce_cow and not _COW_ALWAYS_ON
+
+
+def _copy_on_write() -> AbstractContextManager[object]:
+  return pd.option_context("mode.copy_on_write", True)
+
+
+def _unique(failures: list[ValidationResult]) -> list[ValidationResult]:
+  """Drop repeated failure messages (e.g. one missing column, several checks)."""
+  if len(failures) < 2:  # noqa: PLR2004
+    return failures
+  seen: set[str] = set()
+  unique: list[ValidationResult] = []
+  for r in failures:
+    if r.message is not None:
+      if r.message in seen:
+        continue
+      seen.add(r.message)
+    unique.append(r)
+  return unique
 
 
 # ---------------------------------------------------------------------------
@@ -124,18 +159,17 @@ def _unwrap_annotation(hint: object) -> tuple[object, bool]:
 
 def _extract_validators(args: tuple[object, ...]) -> list[BaseValidator[PandasLike]]:
   """Instantiate validators from ``Annotated`` metadata; other metadata is ignored."""
-  validators: list[BaseValidator[PandasLike]] = []
-  for v in args:
-    if isinstance(v, BaseValidator):
-      validators.append(cast("BaseValidator[PandasLike]", v))
-    elif isinstance(v, type) and issubclass(v, BaseValidator):
-      try:
-        validators.append(cast("BaseValidator[PandasLike]", v()))
-      except TypeError as e:
-        raise TypeError(
-          f"Validator {v.__name__} requires arguments; write {v.__name__}(...)"
-        ) from e
-  return validators
+  return [
+    ensure_instance(cast("BaseValidator[PandasLike]", v))
+    for v in args
+    if _is_validator(v)
+  ]
+
+
+def _is_validator(obj: object) -> bool:
+  return isinstance(obj, BaseValidator) or (
+    isinstance(obj, type) and issubclass(obj, BaseValidator)
+  )
 
 
 def _looks_validated(annotation: str) -> bool:
@@ -156,6 +190,44 @@ def _raw_annotations(func: Callable[..., object]) -> dict[str, object]:
     )
   except (ImportError, NameError, TypeError, AttributeError):
     return {}
+
+
+class _ErasePandasGenerics(ast.NodeTransformer):
+  """Rewrite ``pd.Series[float]`` to ``pd.Series`` inside an annotation string.
+
+  pandas classes are generic only for type checkers (pandas-stubs); at runtime
+  subscripting them raises ``TypeError``.
+  """
+
+  def __init__(self, globalns: dict[str, object], localns: dict[str, object]) -> None:
+    super().__init__()
+    self.globalns = globalns
+    self.localns = localns
+
+  @override
+  def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
+    node = cast("ast.Subscript", self.generic_visit(node))
+    try:
+      code = compile(ast.Expression(node.value), "<annotation>", "eval")
+      value = eval(code, self.globalns, self.localns)  # noqa: S307
+    except Exception:  # noqa: BLE001 (leave anything we cannot evaluate alone)
+      return node
+    if isinstance(value, type) and issubclass(value, _PANDAS_TYPES):
+      return node.value
+    return node
+
+
+def _eval_annotation(
+  annotation: str, globalns: dict[str, object], localns: dict[str, object]
+) -> object:
+  try:
+    return eval(annotation, globalns, localns)  # noqa: S307
+  except TypeError:
+    tree = _ErasePandasGenerics(globalns, localns).visit(
+      ast.parse(annotation, mode="eval")
+    )
+    code = compile(ast.fix_missing_locations(tree), "<annotation>", "eval")
+    return eval(code, globalns, localns)  # noqa: S307
 
 
 def _resolve_type_hints(
@@ -183,7 +255,7 @@ def _resolve_type_hints(
       hints[name] = annotation
       continue
     try:
-      hints[name] = eval(annotation, globalns, dict(localns or {}))  # noqa: S307
+      hints[name] = _eval_annotation(annotation, globalns, dict(localns or {}))
     except Exception as e:  # noqa: BLE001
       if _looks_validated(annotation):
         errors[name] = e
@@ -214,6 +286,12 @@ def _spec_from_hint(hint: object, *, default_is_none: bool = False) -> _Spec | N
   if get_origin(target) is not Annotated:
     return None
   base_type, *metadata = get_args(target)
+  if _is_validator(base_type):
+    shown = base_type.__name__ if isinstance(base_type, type) else str(base_type)
+    raise TypeError(
+      "Validated[...] takes the data type first, then the checks, e.g. "
+      + f"Validated[pd.Series, {shown}]; got the check {shown} first"
+    )
   validators = _extract_validators(tuple(metadata))
   if not validators:
     return None
@@ -248,6 +326,8 @@ class ValidationPlan:
     "signature",
     "specs",
     "validate_return",
+    "var_keyword",
+    "var_positional",
   )
 
   def __init__(
@@ -266,10 +346,10 @@ class ValidationPlan:
     params = list(self.signature.parameters.values())
     self.arg_names = [p.name for p in params]
     self.arg_indices = {name: i for i, name in enumerate(self.arg_names)}
-    self.has_var_args = any(
-      p.kind in {inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD}
-      for p in params
-    )
+    kinds = {p.kind: p.name for p in params}
+    self.var_positional = kinds.get(inspect.Parameter.VAR_POSITIONAL)
+    self.var_keyword = kinds.get(inspect.Parameter.VAR_KEYWORD)
+    self.has_var_args = bool(self.var_positional or self.var_keyword)
     self.defaults: dict[str, object] = {
       p.name: p.default for p in params if p.default is not inspect.Parameter.empty
     }
@@ -317,8 +397,7 @@ class ValidationPlan:
         raise TypeError(
           f"datawarden cannot evaluate the {what} of '{self.func_name}': "
           + f"{type(err).__name__}: {err}. Make sure every name used in the "
-          + "annotation is importable at runtime (not only under TYPE_CHECKING) and "
-          + "that subscripted pandas types such as pd.Series[float] are not used."
+          + "annotation is importable at runtime (not only under TYPE_CHECKING)."
         ) from err
       self._plans.clear()
 
@@ -352,8 +431,8 @@ class ValidationPlan:
     plans = self.plans_for(cfg)
     if not plans:
       return {}
-    if cfg.enforce_cow:
-      with pd.option_context("mode.copy_on_write", True):
+    if _needs_cow(cfg):
+      with _copy_on_write():
         return self._check_args(plans, args, kwargs, cfg)
     return self._check_args(plans, args, kwargs, cfg)
 
@@ -365,9 +444,9 @@ class ValidationPlan:
     cfg: Config,
   ) -> Failures:
     failures: Failures = {}
-    for name, value in self._bound_values(plans, args, kwargs):
+    for label, name, value in self._bound_values(plans, args, kwargs):
       if errors := plans[name].run(value, cfg):
-        failures[name] = errors
+        failures[label] = _unique(errors)
         if cfg.fail_fast:
           break
     return failures
@@ -377,32 +456,62 @@ class ValidationPlan:
     plans: dict[str, OptimizedPlan[PandasLike]],
     args: tuple[object, ...],
     kwargs: Mapping[str, object],
-  ) -> list[tuple[str, object]]:
-    if self.has_var_args or len(args) > len(self.arg_names):
-      bound = self.signature.bind(*args, **kwargs)
-      bound.apply_defaults()
-      return [(n, v) for n, v in bound.arguments.items() if n in plans]
+  ) -> list[tuple[str, str, object]]:
+    """``(label, parameter, value)`` for every value to check.
 
-    values: list[tuple[str, object]] = []
+    ``*args`` / ``**kwargs`` annotations apply to each element, labelled
+    ``args[0]`` / ``kwargs["key"]``.
+    """
+    if self.has_var_args or len(args) > len(self.arg_names):
+      return self._bind_all(plans, args, kwargs)
+
+    values: list[tuple[str, str, object]] = []
     n_pos = len(args)
     for name in self.arg_names:
       if name not in plans:
         continue
       i = self.arg_indices[name]
       if i < n_pos:
-        values.append((name, args[i]))
+        values.append((name, name, args[i]))
       elif name in kwargs:
-        values.append((name, kwargs[name]))
+        values.append((name, name, kwargs[name]))
       elif name in self.defaults:
-        values.append((name, self.defaults[name]))
+        values.append((name, name, self.defaults[name]))
     return values
 
+  def _bind_all(
+    self,
+    plans: dict[str, OptimizedPlan[PandasLike]],
+    args: tuple[object, ...],
+    kwargs: Mapping[str, object],
+  ) -> list[tuple[str, str, object]]:
+    bound = self.signature.bind(*args, **kwargs)
+    bound.apply_defaults()
+    found: list[tuple[str, str, object]] = []
+    for n, v in bound.arguments.items():
+      if n not in plans:
+        continue
+      if n == self.var_positional:
+        items = cast("tuple[object, ...]", v)
+        found.extend((f"{n}[{i}]", n, item) for i, item in enumerate(items))
+      elif n == self.var_keyword:
+        named = cast("dict[str, object]", v)
+        found.extend((f'{n}["{k}"]', n, item) for k, item in named.items())
+      else:
+        found.append((n, n, v))
+    return found
+
   def check_return(self, value: object, cfg: Config) -> Failures:
+    self._ensure_resolved()
     plan = self.plans_for(cfg).get(RETURN_KEY)
     if plan is None:
       return {}
-    errors = plan.run(value, cfg)
-    return {RETURN_KEY: errors} if errors else {}
+    if _needs_cow(cfg):
+      with _copy_on_write():
+        errors = plan.run(value, cfg)
+    else:
+      errors = plan.run(value, cfg)
+    return {RETURN_KEY: _unique(errors)} if errors else {}
 
   def report(self, failures: Failures, cfg: Config) -> None:
     """Raise (or warn about) the collected failures."""
@@ -453,14 +562,16 @@ class GlobalScopeWrap(BaseValidator[pd.DataFrame]):
     if not res.success:
       return ValidationResult(
         success=False,
-        message=f"{res.message} [columns other than {self.exclude_columns}]",
+        message=wrap_message(str(self), self.validator, res.message),
         mask=res.mask,
       )
     return SUCCESS
 
   @override
   def __str__(self) -> str:
-    return f"Global({self.validator}, exclude={self.exclude_columns})"
+    plural = "s" if len(self.exclude_columns) > 1 else ""
+    columns = ", ".join(map(repr, self.exclude_columns))
+    return f"{self.validator} [except column{plural} {columns}]"
 
   @property
   @override
@@ -471,6 +582,11 @@ class GlobalScopeWrap(BaseValidator[pd.DataFrame]):
   @override
   def requires_chunk_state(self) -> bool:
     return self.validator.requires_chunk_state
+
+  @property
+  @override
+  def row_wise(self) -> bool:
+    return self.validator.row_wise
 
 
 class NumbaFusedValidator(BaseValidator[PandasLike]):
@@ -501,6 +617,11 @@ class NumbaFusedValidator(BaseValidator[PandasLike]):
   def requires_chunk_state(self) -> bool:
     return any(v.requires_chunk_state for v in self.validators)
 
+  @property
+  @override
+  def row_wise(self) -> bool:
+    return all(v.row_wise for v in self.validators)
+
   @override
   def validate(
     self,
@@ -530,9 +651,7 @@ class NumbaFusedValidator(BaseValidator[PandasLike]):
           return ValidationResult(success=False, message=str(self), mask=pd_mask)
 
         # Fast path failed, no mask available
-        return ValidationResult(
-          success=False, message=f"Fused validation failed: {self}"
-        )
+        return ValidationResult(success=False, message=str(self))
 
     return self.fallback.validate(data, context)
 
@@ -614,7 +733,8 @@ def _combine_bounds[T: PandasLike](
   if lb is not None and ub is not None:
     contradiction = lb > ub or (lb == ub and (lb_strict or ub_strict))
     if contradiction:
-      raise LogicError(f"Contradictory bounds: {res}")
+      checks = " & ".join(map(str, res))
+      raise LogicError(f"Contradictory checks: {checks} can never pass")
   return res
 
 
@@ -635,14 +755,16 @@ def _extract_numeric_bounds[T: PandasLike](
   others: list[BaseValidator[T]] = []
 
   for v in validators:
-    if isinstance(v, Gt) and v.targets is None and v.value is not None:
-      gt_v = max(gt_v, v.value) if gt_v is not None else v.value
-    elif isinstance(v, Ge) and v.targets is None and v.value is not None:
-      ge_v = max(ge_v, v.value) if ge_v is not None else v.value
-    elif isinstance(v, Lt) and v.targets is None and v.value is not None:
-      lt_v = min(lt_v, v.value) if lt_v is not None else v.value
-    elif isinstance(v, Le) and v.targets is None and v.value is not None:
-      le_v = min(le_v, v.value) if le_v is not None else v.value
+    # Only numeric bounds are merged; datetime bounds are kept as written.
+    bound = cast("float", v.value) if _is_scalar_bound(v) else None  # pyright: ignore[reportAttributeAccessIssue]
+    if bound is not None and isinstance(v, Gt):
+      gt_v = bound if gt_v is None else max(gt_v, bound)
+    elif bound is not None and isinstance(v, Ge):
+      ge_v = bound if ge_v is None else max(ge_v, bound)
+    elif bound is not None and isinstance(v, Lt):
+      lt_v = bound if lt_v is None else min(lt_v, bound)
+    elif bound is not None and isinstance(v, Le):
+      le_v = bound if le_v is None else min(le_v, bound)
     elif isinstance(v, NotNaN):
       has_not_nan = True
     elif isinstance(v, Finite):
@@ -678,7 +800,9 @@ def _fuse_numeric[T: PandasLike](
 
 
 def _is_scalar_bound[T: PandasLike](v: BaseValidator[T]) -> bool:
-  return isinstance(v, (Gt, Ge, Lt, Le)) and v.targets is None and v.value is not None
+  return (
+    isinstance(v, (Gt, Ge, Lt, Le)) and v.targets is None and is_real_number(v.value)
+  )
 
 
 def _fuse_and_simplify(
@@ -700,6 +824,23 @@ def _fuse_and_simplify(
   return simplified
 
 
+def _contains[T: PandasLike](
+  atoms: list[BaseValidator[T]], candidate: BaseValidator[T]
+) -> bool:
+  """Whether an identical check is already planned.
+
+  Repeating a check adds nothing, and stateful checks (``MonoUp``, ``MaxDiff``,
+  ...) keep per-instance state, so a repeated instance would see its own state.
+  """
+  for a in atoms:
+    try:
+      if a is candidate or (type(a) is type(candidate) and a == candidate):
+        return True
+    except (TypeError, ValueError):  # unorderable / ambiguous attribute values
+      continue
+  return False
+
+
 def _optimize[T: PandasLike](
   validators: list[BaseValidator[T]],
   cfg: Config,
@@ -707,7 +848,9 @@ def _optimize[T: PandasLike](
   atoms: list[BaseValidator[T]] = []
   for v in validators:
     for transformed in v.transform():
-      atoms.extend(transformed.decompose())
+      for atom in transformed.decompose():
+        if not _contains(atoms, atom):
+          atoms.append(atom)
 
   claimed_columns = [v.column for v in atoms if isinstance(v, Column)]
   groups = _group_atoms(atoms, claimed_columns)
@@ -762,15 +905,25 @@ class OptimizedPlan[T: PandasLike]:
       1 for v in self.validators if v.priority >= Priority.VECTORIZED
     )
 
+  def _check_type(self, data: object) -> list[ValidationResult] | None:
+    """Handle ``None`` and runtime type checks; returns ``None`` to continue."""
+    if data is None and self.allow_none:
+      return []
+    if self.type_check is not None:
+      if not self.type_check.accepts(data):
+        return [self.type_check.validate(cast("PandasLike", data), _EMPTY_CONTEXT)]
+      return None
+    if data is None:
+      return [
+        ValidationResult(success=False, message="Expected non-None value, got None")
+      ]
+    return None
+
   def run(self, data: object, cfg: Config | None = None) -> list[ValidationResult]:
     """Validate ``data``; return the failed results (empty when valid)."""
     cfg = cfg or get_config()
-    if data is None and self.allow_none:
-      return []
-
-    type_check = self.type_check
-    if type_check is not None and not type_check.accepts(data):
-      return [type_check.validate(cast("PandasLike", data), _EMPTY_CONTEXT)]
+    if (early := self._check_type(data)) is not None:
+      return early
 
     if not isinstance(data, _PANDAS_TYPES):
       return self._run_non_pandas(data, cfg)
@@ -796,14 +949,6 @@ class OptimizedPlan[T: PandasLike]:
       ]
 
     return self._run_sequential(data, cfg)
-
-  def execute_fast(self, data: object) -> str | None:
-    """Validate ``data``; return a failure summary or ``None`` when valid."""
-    cfg = get_config()
-    failures = self.run(data, cfg)
-    if not failures:
-      return None
-    return "\n".join(r.get_summary(with_counts=not cfg.fail_fast) for r in failures)
 
   def _run_sequential(self, data: PandasLike, cfg: Config) -> list[ValidationResult]:
     ctx = ValidationContext(root_data=data)
@@ -866,7 +1011,10 @@ class OptimizedPlan[T: PandasLike]:
 
     context = ValidationContext(root_data=data)
     for i, v in full_data_items:
-      per_validator[i].append(_safe_validate(v, data, context))
+      res = _safe_validate(v, data, context)
+      per_validator[i].append(res)
+      if not res.success and (cfg.fail_fast or v.precondition):
+        return [res]
 
     context.extra[CHUNKED_EXECUTION_KEY] = True
     use_parallel = (
@@ -886,7 +1034,10 @@ class OptimizedPlan[T: PandasLike]:
         results = [_safe_validate(v, chunk, context) for v in chunk_validators]
       for (i, _), res in zip(chunk_items, results, strict=True):
         per_validator[i].append(res)
-      if cfg.fail_fast and any(not r.success for r in results):
+      if any(
+        not r.success and (cfg.fail_fast or v.precondition)
+        for (_, v), r in zip(chunk_items, results, strict=True)
+      ):
         break
 
     full_data_indices = {i for i, _ in full_data_items}
@@ -973,7 +1124,7 @@ def _safe_validate(
     return validator.validate(data, context)
   except Exception as e:  # noqa: BLE001 (report, never crash the caller)
     return ValidationResult(
-      success=False, message=f"{validator} raised {type(e).__name__}: {e}"
+      success=False, message=f"{validator}: raised {type(e).__name__}: {e}"
     )
 
 
@@ -1031,6 +1182,9 @@ def validate[**P, R](
     return validate
   if get_config().skip_validation:
     return func
+  if isinstance(func, (staticmethod, classmethod)):
+    wrapped = validate(cast("Callable[..., object]", func.__func__))
+    return cast("Callable[P, R]", type(func)(wrapped))
 
   target: Callable[..., object] = func  # avoid TypeGuard narrowing of `func`
   is_generator = inspect.isgeneratorfunction(target) or inspect.isasyncgenfunction(
@@ -1079,3 +1233,98 @@ def _async_wrapper[**P, R](
     return result
 
   return cast("Callable[P, R]", cast("Callable[P, Awaitable[object]]", wrapper))
+
+
+# ---------------------------------------------------------------------------
+# Direct / imperative validation
+# ---------------------------------------------------------------------------
+
+
+def _plan_for_check(
+  validators: tuple[object, ...], cfg: Config
+) -> OptimizedPlan[PandasLike]:
+  if not validators:
+    raise TypeError("check() requires at least one validator or Validated type")
+
+  if len(validators) == 1:
+    spec = _spec_from_hint(validators[0])
+    if spec is not None:
+      return OptimizedPlan(
+        list(spec.validators),
+        allow_none=spec.allow_none,
+        expected_type=spec.base_type,
+        config=cfg,
+      )
+
+  for v in validators:
+    if not _is_validator(v):
+      raise TypeError(f"Expected a validator or Validated type, got {v!r}")
+  return OptimizedPlan(_extract_validators(validators), config=cfg)
+
+
+_CHECK_PLAN_CACHE: dict[
+  tuple[tuple[object, ...], bool, bool], OptimizedPlan[PandasLike]
+] = {}
+_CHECK_PLAN_CACHE_LOCK = threading.Lock()
+_MAX_CHECK_PLAN_CACHE = 256
+
+
+def _get_check_plan(
+  validators: tuple[object, ...], cfg: Config
+) -> OptimizedPlan[PandasLike]:
+  key = (validators, cfg.use_numba, bool(cfg.chunk_size_rows))
+  try:
+    hash(key)
+  except TypeError:
+    return _plan_for_check(validators, cfg)
+
+  if (cached := _CHECK_PLAN_CACHE.get(key)) is not None:
+    return cached
+  plan = _plan_for_check(validators, cfg)
+  with _CHECK_PLAN_CACHE_LOCK:
+    if len(_CHECK_PLAN_CACHE) >= _MAX_CHECK_PLAN_CACHE:
+      _CHECK_PLAN_CACHE.clear()
+    _CHECK_PLAN_CACHE[key] = plan
+  return plan
+
+
+def check[T](data: T, *validators: object, name: str = "value") -> T:
+  """Validate ``data`` directly and return it unchanged.
+
+  Accepts one or more validators::
+
+      prices = check(prices, NotEmpty, Finite, Positive)
+
+  or a single ``Validated[...]`` type / PEP 695 type alias (including ``| None``)::
+
+      type Prices = Validated[pd.Series, NotEmpty, Finite, Positive]
+      prices = check(prices, Prices)
+
+  Respects the active configuration (``Overrides``, ``warn_only``, ``fail_fast``,
+  ``chunk_size_rows``, ``skip_validation``, etc.). On failure the
+  :class:`~datawarden.ValidationError` is keyed by ``name``.
+  """
+  cfg = get_config()
+  if cfg.skip_validation:
+    return data
+
+  plan = _get_check_plan(validators, cfg)
+  if _needs_cow(cfg):
+    with _copy_on_write():
+      failures = plan.run(data, cfg)
+  else:
+    failures = plan.run(data, cfg)
+
+  if failures:
+    failures = _unique(failures)
+    with_counts = not cfg.fail_fast
+    err = ValidationError(
+      f"Validation failed for '{name}'",
+      [f" - {r.get_summary(with_counts=with_counts)}" for r in failures],
+      {name: failures},
+    )
+    if not cfg.warn_only:
+      raise err
+    warnings.warn(str(err), ValidationWarning, stacklevel=2)
+
+  return data

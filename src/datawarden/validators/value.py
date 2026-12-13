@@ -1,14 +1,21 @@
 from __future__ import annotations
 
 from abc import ABC
+import math
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast, override
 
 import numpy as np
 import pandas as pd
 
 from ..common import PandasLike
-from .base import SUCCESS, BaseValidator, Priority, ValidationResult
-from .numeric import NumericValidator, format_number
+from .base import SUCCESS, BaseValidator, Priority, ValidationResult, mask_to_pandas
+from .numeric import (
+  NumericValidator,
+  as_temporal,
+  format_number,
+  is_real_number,
+  is_temporal,
+)
 
 if TYPE_CHECKING:
   from collections.abc import Callable, Iterable
@@ -70,7 +77,7 @@ class Is[T: PandasLike](BaseValidator[T]):
       res = self.predicate(data)
     except Exception as e:  # noqa: BLE001 (User predicate can raise anything)
       return ValidationResult(
-        success=False, message=f"Is({self.name}) raised exception: {e}"
+        success=False, message=f"{self}: raised {type(e).__name__}: {e}"
       )
 
     # Handle numpy array / pandas object
@@ -79,15 +86,13 @@ class Is[T: PandasLike](BaseValidator[T]):
         return SUCCESS
       # res should be a mask here
       if isinstance(res, (pd.Series, pd.DataFrame)):
-        return ValidationResult(
-          success=False, message=f"Is({self.name}) failed", mask=res
-        )
-      return ValidationResult(success=False, message=f"Is({self.name}) failed")
+        return ValidationResult(success=False, message=str(self), mask=res)
+      return ValidationResult(success=False, message=str(self))
 
     if res is True or res is np.True_:
       return SUCCESS
 
-    return ValidationResult(success=False, message=f"Is({self.name}) failed")
+    return ValidationResult(success=False, message=str(self))
 
   @override
   def __str__(self) -> str:
@@ -109,6 +114,11 @@ class Rows(BaseValidator[pd.DataFrame]):
   def numba_supported(self) -> bool:
     return False
 
+  @property
+  @override
+  def row_wise(self) -> bool:
+    return True
+
   @override
   def validate(
     self, data: pd.DataFrame, context: ValidationContext
@@ -119,14 +129,12 @@ class Rows(BaseValidator[pd.DataFrame]):
       mask: pd.Series[bool] = data.apply(self.predicate, axis=1)
     except Exception as e:  # noqa: BLE001 (User predicate can raise anything)
       return ValidationResult(
-        success=False, message=f"Rows({self.name}) raised exception: {e}"
+        success=False, message=f"{self}: raised {type(e).__name__}: {e}"
       )
 
     if _all_true_no_na(mask):
       return SUCCESS
-    return ValidationResult(
-      success=False, message=f"Rows({self.name}) failed", mask=mask
-    )
+    return ValidationResult(success=False, message=str(self), mask=mask)
 
   @override
   def __str__(self) -> str:
@@ -143,19 +151,26 @@ _INCLUSIVE_MODES: dict[str, tuple[bool, bool]] = {
 }
 
 
-class _IntervalValidator[T: (pd.Series[float], pd.DataFrame)](NumericValidator[T], ABC):
+class _IntervalValidator[T: (pd.Series[float], pd.DataFrame, pd.Index)](
+  NumericValidator[T], ABC
+):
   """Shared logic for :class:`Between` and :class:`Outside`.
 
   ``inclusive`` describes the interval ``lower .. upper`` exactly like pandas'
   ``Series.between``: ``"both"`` means ``[lower, upper]``, ``"left"`` means
-  ``[lower, upper)``, and so on.
+  ``[lower, upper)``, and so on. Bounds are numbers, or both datetime-like
+  (``pd.Timestamp`` / ``pd.Timedelta`` and their standard-library equivalents).
   """
 
   __slots__ = ("inclusive", "lower", "upper")
   inside: ClassVar[bool]
 
   def __init__(
-    self, lower: float, upper: float, /, inclusive: Inclusive = "both"
+    self,
+    lower: float | pd.Timestamp | pd.Timedelta,
+    upper: float | pd.Timestamp | pd.Timedelta,
+    /,
+    inclusive: Inclusive = "both",
   ) -> None:
     super().__init__()
     name = type(self).__name__
@@ -163,16 +178,42 @@ class _IntervalValidator[T: (pd.Series[float], pd.DataFrame)](NumericValidator[T
       raise ValueError(
         f"{name}: inclusive must be one of {sorted(_INCLUSIVE_MODES)}, got {inclusive!r}"
       )
-    if lower > upper:
-      raise ValueError(f"{name}: lower ({lower}) must not exceed upper ({upper})")
-    self.lower = lower
-    self.upper = upper
+    lo_t, hi_t = as_temporal(lower, name), as_temporal(upper, name)
+    if lo_t is not None or hi_t is not None:
+      if lo_t is None or hi_t is None or type(lo_t) is not type(hi_t):
+        raise TypeError(
+          f"{name}() bounds must both be numbers, both timestamps or both "
+          + f"timedeltas, got {type(lower).__name__} and {type(upper).__name__}"
+        )
+      lower, upper = lo_t, hi_t
+    elif not is_real_number(lower) or not is_real_number(upper):
+      raise TypeError(
+        f"{name}() expects real numbers (or timestamps) for lower and upper, "
+        + f"got {type(lower).__name__} and {type(upper).__name__}"
+      )
+    elif math.isnan(cast("float", lower)) or math.isnan(cast("float", upper)):
+      raise ValueError(f"{name}() bounds must not be NaN")
+    if lower > upper:  # pyright: ignore[reportOperatorIssue]
+      raise ValueError(
+        f"{name}: lower ({format_number(lower)}) must not exceed upper "
+        + f"({format_number(upper)})"
+      )
+    self.lower: float | pd.Timestamp | pd.Timedelta = lower
+    self.upper: float | pd.Timestamp | pd.Timedelta = upper
     self.inclusive: Inclusive = inclusive
+    self._pandas_ops = is_temporal(lower)
 
   @property
   @override
   def numba_supported(self) -> bool:
-    return True
+    return not self._pandas_ops
+
+  @override
+  def _get_mask_pandas(self, data: T) -> npt.NDArray[np.bool_]:
+    inside = np.asarray(self._in_interval(data), dtype=np.bool_)
+    if self.inside:
+      return inside
+    return ~inside & ~np.asarray(pd.isna(data), dtype=np.bool_)
 
   def _ops(self) -> tuple[str, str]:
     """Operators for ``value <op> lower`` and ``value <op> upper`` inside the interval."""
@@ -187,6 +228,8 @@ class _IntervalValidator[T: (pd.Series[float], pd.DataFrame)](NumericValidator[T
 
   @override
   def _get_mask_numpy(self, data: npt.NDArray[np.floating]) -> npt.NDArray[np.bool_]:
+    if self._pandas_ops:
+      raise NotImplementedError("datetime bounds use pandas")
     inside = self._in_interval(data)
     if self.inside:
       return inside
@@ -202,8 +245,9 @@ class _IntervalValidator[T: (pd.Series[float], pd.DataFrame)](NumericValidator[T
     # Every value must be outside: the whole range lies on one side.
     lo, hi = min(start, last), max(start, last)
     lo_op, hi_op = self._ops()
-    below = hi < self.lower if lo_op == ">=" else hi <= self.lower
-    above = lo > self.upper if hi_op == "<=" else lo >= self.upper
+    lower, upper = cast("float", self.lower), cast("float", self.upper)
+    below = hi < lower if lo_op == ">=" else hi <= lower
+    above = lo > upper if hi_op == "<=" else lo >= upper
     return below or above
 
   @override
@@ -231,7 +275,7 @@ class _IntervalValidator[T: (pd.Series[float], pd.DataFrame)](NumericValidator[T
     return f"{type(self).__name__}({args})"
 
 
-class Between[T: (pd.Series[float], pd.DataFrame)](_IntervalValidator[T]):
+class Between[T: (pd.Series[float], pd.DataFrame, pd.Index)](_IntervalValidator[T]):
   """All values within ``lower .. upper`` (``inclusive`` as in ``Series.between``)."""
 
   __slots__ = ()
@@ -242,7 +286,7 @@ class Between[T: (pd.Series[float], pd.DataFrame)](_IntervalValidator[T]):
     return Outside(self.lower, self.upper, inclusive=self.inclusive)
 
 
-class Outside[T: (pd.Series[float], pd.DataFrame)](_IntervalValidator[T]):
+class Outside[T: (pd.Series[float], pd.DataFrame, pd.Index)](_IntervalValidator[T]):
   """All values outside the interval ``lower .. upper``; the exact opposite of
   ``Between(lower, upper, inclusive=...)`` (NaN still fails)."""
 
@@ -267,24 +311,26 @@ class _MembershipValidator[T: PandasLike](BaseValidator[T], ABC):
       raise TypeError(f"{type(self).__name__}() needs at least one value")
     self.values: tuple[object, ...] = values
 
+  @property
+  @override
+  def row_wise(self) -> bool:
+    return True
+
   @override
   def validate(self, data: T, context: ValidationContext) -> ValidationResult:
     del context  # Unused
-    vals = data.to_numpy(copy=False)
-    mask: npt.NDArray[np.bool_] = np.isin(vals, np.array(self.values, dtype=object))
+    isin = data.isin(self.values)
+    mask: npt.NDArray[np.bool_] = np.asarray(isin, dtype=np.bool_)
     if not self.members_allowed:
-      mask = ~mask
+      notna = np.asarray(data.notna(), dtype=np.bool_)
+      mask = ~mask & notna
 
     if mask.all():
       return SUCCESS
 
-    pd_mask: pd.Series[bool] | pd.DataFrame
-    if isinstance(data, pd.DataFrame):
-      pd_mask = pd.DataFrame(mask, index=data.index, columns=data.columns, copy=False)
-    else:
-      index = data if isinstance(data, pd.Index) else data.index
-      pd_mask = pd.Series(mask, index=index, copy=False)
-    return ValidationResult(success=False, message=str(self), mask=pd_mask)
+    return ValidationResult(
+      success=False, message=str(self), mask=mask_to_pandas(data, mask)
+    )
 
   @override
   def __str__(self) -> str:

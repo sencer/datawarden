@@ -2,7 +2,9 @@
 
 import numpy as np
 import pandas as pd
+import pytest
 
+from datawarden import LogicError
 from datawarden.context import ValidationContext
 from datawarden.validators import Ge, Le, Lt, Positive
 from datawarden.validators.base import And, Fail, Not, Or, Pass
@@ -70,18 +72,15 @@ class TestTautologyDetection:
 
 
 class TestContradictionDetection:
-  """Tests for And(A, ~A) -> Fail contradiction detection."""
+  """Tests for And(A, ~A) contradiction detection."""
 
   def test_and_contradiction_detection(self):
-    """Test that And(A, ~A) is detected as contradiction."""
+    """And(A, ~A) raises LogicError, like contradictory bounds."""
     v = Ge(10)
-    v_neg = ~v  # Lt(10)
-    and_v = And(v, v_neg)
+    and_v = And(v, ~v)  # Ge(10) & Lt(10)
 
-    # transform() should detect contradiction and return [Fail()]
-    transformed = and_v.transform()
-    assert len(transformed) == 1
-    assert isinstance(transformed[0], Fail)
+    with pytest.raises(LogicError, match=r"Contradictory checks: Ge\(10\) & Lt\(10\)"):
+      and_v.transform()
 
 
 class TestOperatorInjection:

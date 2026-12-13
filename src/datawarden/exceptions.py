@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, override
 
+from .common import LogicError
+
 if TYPE_CHECKING:
   from collections.abc import Mapping, Sequence
 
@@ -91,7 +93,4 @@ class ValidationWarning(UserWarning):
   """Emitted instead of :class:`ValidationError` when ``warn_only`` is enabled."""
 
 
-class LogicError(ValueError):
-  """Raised at decoration time when validators contradict each other."""
-
-  __slots__ = ()
+__all__ = ["RETURN_KEY", "LogicError", "ValidationError", "ValidationWarning"]

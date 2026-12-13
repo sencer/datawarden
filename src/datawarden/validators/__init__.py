@@ -1,3 +1,5 @@
+import warnings
+
 from ..common import PandasLike
 from .base import (
   SUCCESS,
@@ -23,7 +25,6 @@ from .numeric import (
   Negative,
   NonNegative,
   NonPositive,
-  NotIsNaN,
   NotNaN,
   NumericValidator,
   Positive,
@@ -76,7 +77,6 @@ __all__ = [
   "NonPositive",
   "Not",
   "NotEmpty",
-  "NotIsNaN",
   "NotNaN",
   "NotOneOf",
   "NumericValidator",
@@ -92,3 +92,12 @@ __all__ = [
   "Unique",
   "ValidationResult",
 ]
+
+
+def __getattr__(name: str) -> object:
+  if name == "NotIsNaN":
+    warnings.warn(
+      "NotIsNaN is deprecated; use NotNaN", DeprecationWarning, stacklevel=2
+    )
+    return NotNaN
+  raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import math
 from typing import TYPE_CHECKING, Any, ClassVar, cast, override
 
 import numpy as np
 import pandas as pd
 
 from ..context import CHUNKED_EXECUTION_KEY, FULL_DATA_EXECUTION_KEY
-from .base import SUCCESS, BaseValidator, Priority, ValidationResult
+from .base import SUCCESS, BaseValidator, Priority, ValidationResult, mask_to_pandas
 from .numeric import NumericValidator, format_number
 
 if TYPE_CHECKING:
@@ -16,6 +17,7 @@ if TYPE_CHECKING:
   from ..context import ValidationContext
 
 MIN_LEN_FOR_DIFF = 2
+_NAT_I64 = np.iinfo(np.int64).min
 
 type DiffState = float | npt.NDArray[np.floating]
 
@@ -96,21 +98,16 @@ def _diff_mask_with_state(
 
 
 def _diff_result(
-  data: pd.Series[float] | pd.DataFrame,
+  data: pd.Series[float] | pd.DataFrame | pd.Index[float],
   mask_arr: npt.NDArray[np.bool_],
   message: str,
 ) -> ValidationResult:
   if mask_arr.all():
     return SUCCESS
 
-  if isinstance(data, pd.Series):
-    mask: pd.Series[bool] | pd.DataFrame = pd.Series(
-      mask_arr, index=data.index, copy=False
-    )
-  else:
-    mask = pd.DataFrame(mask_arr, index=data.index, columns=data.columns, copy=False)
-
-  return ValidationResult(success=False, message=message, mask=mask)
+  return ValidationResult(
+    success=False, message=message, mask=mask_to_pandas(data, mask_arr)
+  )
 
 
 class _DiffBound[T: (pd.Series[float], pd.DataFrame)](NumericValidator[T], ABC):
@@ -125,6 +122,8 @@ class _DiffBound[T: (pd.Series[float], pd.DataFrame)](NumericValidator[T], ABC):
     super().__init__()
     if isinstance(value, bool) or not isinstance(value, (int, float, np.number)):
       raise TypeError(f"{type(self).__name__}() expects a number, got {value!r}")
+    if math.isnan(float(value)):
+      raise ValueError(f"{type(self).__name__}() value must not be NaN")
     if value < 0:
       raise ValueError(
         f"{type(self).__name__}() expects a non-negative number, got {value}"
@@ -160,18 +159,19 @@ class _DiffBound[T: (pd.Series[float], pd.DataFrame)](NumericValidator[T], ABC):
     arr_name: str = "arr",
     is_range_index: bool = False,
   ) -> None:
-    # First element passes; the rest check |arr[i] - arr[i-1]| against the bound.
+    # First element passes if not NaN; the rest check |arr[i] - arr[i-1]| against the bound.
     if is_range_index and arr_name == "index_arr":
       parts.append(f"((i == 0) or (abs(r_step) {self.op_str} {self.value!r}))")
     else:
       parts.append(
-        f"((i == 0) or (abs({target} - {arr_name}[i-1]) {self.op_str} {self.value!r}))"
+        f"(((i == 0) and (not np.isnan({target}))) or "
+        + f"((i > 0) and (abs({target} - {arr_name}[i-1]) {self.op_str} {self.value!r})))"
       )
 
   @override
   def _get_mask_numpy(self, data: npt.NDArray[np.floating]) -> npt.NDArray[np.bool_]:
     if len(data) == 0:
-      return np.array([], dtype=np.bool_)
+      return np.ones(data.shape, dtype=np.bool_)  # same shape as other masks
     mask, _ = _diff_mask_with_state(data, None, self.value, at_most=self.at_most)
     return mask
 
@@ -235,7 +235,7 @@ def _datetime_ns(
 ) -> npt.NDArray[np.int64] | ValidationResult:
   if not pd.api.types.is_datetime64_any_dtype(data.dtype):
     return ValidationResult(
-      success=False, message=f"{owner} requires datetime data, got dtype {data.dtype}"
+      success=False, message=f"{owner}: requires datetime data, got {data.dtype}"
     )
   values = data if isinstance(data, pd.Index) else pd.DatetimeIndex(data)
   if getattr(values, "tz", None) is not None:
@@ -252,12 +252,22 @@ class _GapValidator(BaseValidator["pd.Series[float] | pd.Index[float]"], ABC):
   def __init__(self, duration: object, /) -> None:
     super().__init__()
     self._ns = _to_nanoseconds(duration, type(self).__name__)
+    if self._ns < 0:
+      raise ValueError(
+        f"{type(self).__name__}() expects a non-negative duration, got {duration!r}"
+      )
     self.duration = pd.Timedelta(self._ns, unit="ns")
-    self._label = duration if isinstance(duration, str) else str(self.duration)
+    # Printed as written: NoTimeGaps('1min'), NoTimeGaps(Timedelta('0 days 00:01:00')).
+    self._label = repr(duration if isinstance(duration, str) else self.duration)
 
   @property
   @override
   def requires_chunk_state(self) -> bool:
+    return True
+
+  @property
+  @override
+  def row_wise(self) -> bool:
     return True
 
   @property
@@ -268,46 +278,58 @@ class _GapValidator(BaseValidator["pd.Series[float] | pd.Index[float]"], ABC):
   @abstractmethod
   def _gap_ok(self, diffs: npt.NDArray[np.int64]) -> npt.NDArray[np.bool_]: ...
 
-  @abstractmethod
-  def _expectation(self) -> str: ...
+  def _compute_gap_mask(
+    self, ts: npt.NDArray[np.int64], is_nat: npt.NDArray[np.bool_]
+  ) -> npt.NDArray[np.bool_]:
+    full_mask = np.empty(len(ts), dtype=np.bool_)
+    full_mask[0] = not bool(is_nat[0])
+    if len(ts) < MIN_LEN_FOR_DIFF:
+      return full_mask
+    if bool(is_nat.any()):
+      pair_valid = ~is_nat[:-1] & ~is_nat[1:]
+      step_ok = np.zeros(len(ts) - 1, dtype=np.bool_)
+      if pair_valid.any():
+        step_ok[pair_valid] = self._gap_ok(ts[1:][pair_valid] - ts[:-1][pair_valid])
+      full_mask[1:] = step_ok & ~is_nat[1:]
+    else:
+      full_mask[1:] = self._gap_ok(np.diff(ts))
+    return full_mask
 
   @override
   def validate(
     self, data: pd.Series[float] | pd.Index[float], context: ValidationContext
   ) -> ValidationResult:
-    ts = _datetime_ns(data, type(self).__name__)
+    if isinstance(data, pd.DataFrame):
+      return ValidationResult(
+        success=False, message=f"{self}: requires a Series or Index, got DataFrame"
+      )
+    ts = _datetime_ns(data, str(self))
     if isinstance(ts, ValidationResult):
       return ts
     if len(ts) == 0:
       return SUCCESS
 
+    is_nat = ts == _NAT_I64
     last_ts = cast("int | None", context.extra.get(self._state_key))
     context.extra[self._state_key] = int(ts[-1])
-    if last_ts is not None and not self._gap_ok(np.array([ts[0] - last_ts]))[0]:
-      return ValidationResult(
-        success=False,
-        message=f"Time gap found between chunks ({self._expectation()})",
-      )
+    if last_ts is not None and (
+      last_ts == _NAT_I64
+      or bool(is_nat[0])
+      or not self._gap_ok(np.array([ts[0] - last_ts], dtype=np.int64))[0]
+    ):
+      return ValidationResult(success=False, message=f"{self}: broken between chunks")
 
-    if len(ts) < MIN_LEN_FOR_DIFF:
+    full_mask = self._compute_gap_mask(ts, is_nat)
+    if full_mask.all():
       return SUCCESS
 
-    ok = self._gap_ok(np.diff(ts))
-    if ok.all():
-      return SUCCESS
-
-    full_mask = np.empty(len(ts), dtype=np.bool_)
-    full_mask[0] = True
-    full_mask[1:] = ok
     index = data if isinstance(data, pd.Index) else data.index
     pd_mask: pd.Series[bool] = pd.Series(full_mask, index=index, copy=False)
-    return ValidationResult(
-      success=False, message=f"Time gap found ({self._expectation()})", mask=pd_mask
-    )
+    return ValidationResult(success=False, message=str(self), mask=pd_mask)
 
   @override
   def __str__(self) -> str:
-    return f"{type(self).__name__}({self._label!r})"
+    return f"{type(self).__name__}({self._label})"
 
 
 class NoTimeGaps(_GapValidator):
@@ -323,10 +345,6 @@ class NoTimeGaps(_GapValidator):
   def _gap_ok(self, diffs: npt.NDArray[np.int64]) -> npt.NDArray[np.bool_]:
     return diffs == self._ns
 
-  @override
-  def _expectation(self) -> str:
-    return f"expected exactly {self._label}"
-
 
 class MaxGap(_GapValidator):
   """Consecutive timestamps are at most ``duration`` apart: ``MaxGap("5min")``."""
@@ -336,10 +354,6 @@ class MaxGap(_GapValidator):
   @override
   def _gap_ok(self, diffs: npt.NDArray[np.int64]) -> npt.NDArray[np.bool_]:
     return diffs <= self._ns
-
-  @override
-  def _expectation(self) -> str:
-    return f"larger than {self._label}"
 
 
 class Unique[T: (pd.Series[float], pd.Index[float])](BaseValidator[T]):
@@ -353,9 +367,18 @@ class Unique[T: (pd.Series[float], pd.Index[float])](BaseValidator[T]):
   def chunkable(self) -> bool:
     return False
 
+  @property
+  @override
+  def row_wise(self) -> bool:
+    return True
+
   @override
   def validate(self, data: T, context: ValidationContext) -> ValidationResult:
     del context  # Unused
+    if isinstance(data, pd.DataFrame):
+      return ValidationResult(
+        success=False, message=f"{self}: requires a Series or Index, got DataFrame"
+      )
     if data.is_unique:
       return SUCCESS
 
@@ -367,9 +390,7 @@ class Unique[T: (pd.Series[float], pd.Index[float])](BaseValidator[T]):
     else:
       duplicated = data.duplicated(keep=False)
 
-    return ValidationResult(
-      success=False, message="Values are not unique", mask=~duplicated
-    )
+    return ValidationResult(success=False, message=str(self), mask=~duplicated)
 
 
 class _Monotonic(BaseValidator["pd.Series[float] | pd.Index[float]"], ABC):
@@ -391,6 +412,11 @@ class _Monotonic(BaseValidator["pd.Series[float] | pd.Index[float]"], ABC):
   @property
   @override
   def requires_chunk_state(self) -> bool:
+    return True
+
+  @property
+  @override
+  def row_wise(self) -> bool:
     return True
 
   @property
@@ -417,7 +443,10 @@ class _Monotonic(BaseValidator["pd.Series[float] | pd.Index[float]"], ABC):
       # previous <op> current  <=>  0 <op> step
       parts.append(f"((i == 0) or (0 {op} r_step))")
     else:
-      parts.append(f"((i == 0) or ({arr_name}[i-1] {op} {target}))")
+      parts.append(
+        f"(((i == 0) and (not np.isnan({target}))) or "
+        + f"((i > 0) and ({arr_name}[i-1] {op} {target})))"
+      )
 
   def _holds(self, previous: Any, current: Any) -> Any:  # noqa: ANN401
     op = self._op()
@@ -433,6 +462,10 @@ class _Monotonic(BaseValidator["pd.Series[float] | pd.Index[float]"], ABC):
   def validate(
     self, data: pd.Series[float] | pd.Index[float], context: ValidationContext
   ) -> ValidationResult:
+    if isinstance(data, pd.DataFrame):
+      return ValidationResult(
+        success=False, message=f"{self}: requires a Series or Index, got DataFrame"
+      )
     if len(data) == 0:
       return SUCCESS
 
@@ -440,9 +473,7 @@ class _Monotonic(BaseValidator["pd.Series[float] | pd.Index[float]"], ABC):
     last_val = context.extra.get(self._state_key)
     context.extra[self._state_key] = vals[-1]
     if last_val is not None and not bool(self._holds(last_val, vals[0])):
-      return ValidationResult(
-        success=False, message="Monotonicity broken between chunks"
-      )
+      return ValidationResult(success=False, message=f"{self}: broken between chunks")
 
     if not self.strict:
       fast = pd.Index(vals)
@@ -466,11 +497,8 @@ class _Monotonic(BaseValidator["pd.Series[float] | pd.Index[float]"], ABC):
       return SUCCESS
 
     index = data if isinstance(data, pd.Index) else data.index
-    direction = "increasing" if self.increasing else "decreasing"
     return ValidationResult(
-      success=False,
-      message=f"Not monotonically {direction}{' (strict)' if self.strict else ''}",
-      mask=pd.Series(mask, index=index, copy=False),
+      success=False, message=str(self), mask=pd.Series(mask, index=index, copy=False)
     )
 
   @override

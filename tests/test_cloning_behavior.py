@@ -86,10 +86,9 @@ def test_state_isolation_in_validation() -> None:
     with pytest.raises(ValidationError) as exc:
       process(df)
 
-    assert "Column 'b' failed" in str(exc.value)
-    assert "Monotonicity broken between chunks" in str(exc.value)
+    assert "Column('b', MonoUp): broken between chunks" in str(exc.value)
     # Ensure A didn't fail (it is monotonic)
-    assert "Column 'a' failed" not in str(exc.value)
+    assert "Column('a'" not in str(exc.value)
 
 
 def test_recursive_clone_and() -> None:

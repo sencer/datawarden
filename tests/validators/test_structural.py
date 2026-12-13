@@ -43,7 +43,7 @@ def test_dtype_is_not_skipped_when_numeric_validator_is_accelerated() -> None:
     return True
 
   invalid_dtype = pd.Series(range(1, 6001), dtype="int64")
-  with pytest.raises(ValidationError, match="Expected dtype float64"):
+  with pytest.raises(ValidationError, match=r"Dtype\(float64\): got int64"):
     process(invalid_dtype)
 
 
@@ -64,7 +64,7 @@ def test_shape() -> None:
   # Cols on Series -> Fail/Error message
   res = Shape(cols=1).validate(s, CTX)
   assert not res.success
-  assert res.message and "1D" in res.message
+  assert res.message == "Shape(cols=1): data is one-dimensional"
 
 
 def test_column() -> None:
@@ -79,10 +79,11 @@ def test_column() -> None:
   v = Column("a", Gt(5))
   res = v.validate(df, CTX)
   assert not res.success
-  assert "Column 'a' failed" in res.message
-  pd.testing.assert_frame_equal(
+  assert res.message == "Column('a', Gt(5))"
+  pd.testing.assert_series_equal(
     res.mask,
-    pd.DataFrame({"a": [False, False], "b": [True, True]}),
+    pd.Series([False, False], name="a"),
+    check_names=False,
   )
 
   # Does not exist

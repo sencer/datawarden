@@ -5,6 +5,7 @@ import pandas as pd
 import pytest
 
 from datawarden import Overrides, Validated, validate
+from datawarden.backends.numba import run_numba_validation_column_mode
 from datawarden.context import ValidationContext
 from datawarden.exceptions import ValidationError
 from datawarden.validators import Ge, Gt, Le, Lt
@@ -156,3 +157,17 @@ class TestNumbaColumnComparisonWithDecorator:
     df_invalid = pd.DataFrame({"high": [5.0, 20.0], "low": [10.0, 10.0]})
     with pytest.raises(ValidationError):
       process(df_invalid)
+
+
+def test_column_comparison_compiles_a_numba_kernel() -> None:
+  # Regression: the kernel cache key was built with the row-mode expression,
+  # which multi-column comparisons do not have, so the kernel was never used and
+  # validation silently fell back to the slower pandas path.
+  df = pd.DataFrame({"high": [2.0, 3.0, 1.0], "low": [1.0, 2.0, 2.0]})
+  v = Ge("high", "low")
+  ok, mask = run_numba_validation_column_mode(
+    df, [v], {"high": 0, "low": 1}, len(df), cache_obj=v
+  )
+  assert not ok
+  assert mask is not None
+  assert mask.tolist() == [True, True, False]

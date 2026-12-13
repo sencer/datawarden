@@ -8,12 +8,23 @@ import pandas as pd
 type PandasLike = pd.Series | pd.DataFrame | pd.Index
 
 
+class LogicError(ValueError):
+  """Raised at decoration time when validators contradict each other."""
+
+  __slots__ = ()
+
+  __module__ = "datawarden"
+
+
 @runtime_checkable
 class ValidatorProtocol(Protocol):
   """Protocol for validators used by Numba backend."""
 
   @property
   def uses_index(self) -> bool: ...
+
+  @property
+  def requires_chunk_state(self) -> bool: ...
 
   def build_numba_expr(
     self,

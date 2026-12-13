@@ -76,7 +76,7 @@ def test_nary_missing_column() -> None:
 
   with pytest.raises(ValidationError) as excinfo:
     func(pd.DataFrame({"c": [1]}))
-  assert "Missing columns" in str(excinfo.value)
+  assert "Ge('a', 'b'): missing columns" in str(excinfo.value)
 
 
 def test_unary_still_works() -> None:

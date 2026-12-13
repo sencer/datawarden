@@ -2,7 +2,8 @@
 
 from . import config
 from .config import Config, Overrides, get_config
-from .core import Validated, validate
+from .context import ValidationContext
+from .core import Validated, check, validate
 from .exceptions import LogicError, ValidationError, ValidationWarning
 from .validators import (
   And,
@@ -36,7 +37,6 @@ from .validators import (
   Not,
   NotEmpty,
   NoTimeGaps,
-  NotIsNaN,
   NotNaN,
   NotOneOf,
   OneOf,
@@ -86,7 +86,6 @@ __all__ = [
   "NonPositive",
   "Not",
   "NotEmpty",
-  "NotIsNaN",
   "NotNaN",
   "NotOneOf",
   "OneOf",
@@ -99,11 +98,24 @@ __all__ = [
   "Shape",
   "Unique",
   "Validated",
+  "ValidationContext",
   "ValidationError",
   "ValidationResult",
   "ValidationWarning",
   "__version__",
+  "check",
   "config",
   "get_config",
   "validate",
 ]
+
+
+def __getattr__(name: str) -> object:
+  if name == "NotIsNaN":
+    import warnings  # noqa: PLC0415
+
+    warnings.warn(
+      "NotIsNaN is deprecated; use NotNaN", DeprecationWarning, stacklevel=2
+    )
+    return NotNaN
+  raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

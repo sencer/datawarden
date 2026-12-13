@@ -54,16 +54,37 @@ calculate_returns(pd.Series([100.0, np.nan, -1.0]))
 ## How validation works
 
 * `Validated[T, check, ...]` is `typing.Annotated`. The value must be an instance of
-  `T` (`float` also accepts `int`), then every check must pass.
+  `T` (`float` also accepts `int`), then every check must pass. Type arguments for
+  pandas-stubs are fine: `Validated[pd.Series[float], Gt(0)]` (with
+  `from __future__ import annotations`).
 * **Arguments and the return value** are validated. Annotate the return type with
   `Validated[...]` to check what the function produces.
 * `Validated[...] | None`, and any parameter whose default is `None`, accepts `None`.
 * Checks without arguments can be written bare: `Finite` and `Finite()` are the same.
+* `*args` and `**kwargs` annotations apply to each element, reported as
+  `args[0]` / `kwargs["name"]`.
 * **All failures are reported together**: every failing argument and every failing check,
   each with the number of offending rows.
 * **NaN fails every check** unless you allow it explicitly with `| IsNaN`.
 * Works with `pd.Series`, `pd.DataFrame`, `pd.Index`, NumPy arrays and plain scalars,
-  and on sync functions, `async` functions and methods. Validated functions are thread-safe.
+  and on sync functions, `async` functions, methods, `staticmethod`, and `classmethod`.
+  Validated functions are thread-safe.
+
+### Direct validation with `check`
+
+To validate a value outside a function signature, call `check(data, *validators)` —
+it runs the same optimized pipeline, respects `Overrides`, and returns `data` unchanged:
+
+```python
+from datawarden import Finite, NotEmpty, Positive, Validated, check
+
+prices = check(raw_prices, NotEmpty, Finite, Positive, name="prices")
+# ValidationError: Validation failed for 'prices':
+#  - Positive (1/2 rows failed)
+
+type Prices = Validated[pd.Series, NotEmpty, Finite, Positive]
+prices = check(raw_prices, Prices)   # also checks the type and | None
+```
 
 ### Scalars and arrays
 
@@ -78,6 +99,16 @@ def place_order(
 ```
 
 ### Errors
+
+Every failure line names the check exactly as it is written in the annotation,
+followed by details or the number of offending rows:
+
+```text
+Validation failed in 'process_ohlc':
+ - argument 'df': Index(MonoUp) (1/2 rows failed)
+ - argument 'df': Column('close', Positive) (1/2 rows failed)
+ - argument 'df': Column('volume'): column not found
+```
 
 ```python
 try:
@@ -100,12 +131,19 @@ from datawarden import Ge, IsNaN, Le, Not
 
 UnitInterval = Validated[pd.Series, Ge(0) & Le(1)]
 UnitOrMissing = Validated[pd.Series, (Ge(0) & Le(1)) | IsNaN]
-NotZero = Validated[pd.Series, ~Eq(0)]          # same as Ne(0)
+PositiveOrMissing = Validated[pd.Series, IsNaN | Positive]   # bare classes work too
+NotZero = Validated[pd.Series, ~Eq(0)]                       # same as Ne(0)
+NonPos = Validated[pd.Series, ~Positive]                     # same as NonPositive
 ```
 
-`&`, `|` and `~` build `And`, `Or` and negations. `~` picks the natural opposite
-(`~Gt(0)` is `Le(0)`, `~Between(0, 1)` is `Outside(0, 1)`, `~OneOf(...)` is `NotOneOf(...)`),
-and NaN still fails it. `Not(check)` is the literal complement and does accept NaN.
+`&`, `|` and `~` build `And`, `Or` and negations (on both instances and bare
+zero-argument classes). `~` picks the natural opposite
+(`~Gt(0)` is `Le(0)`, `~Between(0, 1)` is `Outside(0, 1)`, `~OneOf(...)` is `NotOneOf(...)`,
+`~Finite` is `Infinite`, `~NotEmpty` is `Empty`), and NaN still fails it. `Not(check)`
+is the literal complement and does accept NaN.
+
+Checks that can never pass together (`Gt(0) & Le(0)`, `Finite & ~Finite`, or
+`Gt(10), Lt(5)` in one annotation) raise `LogicError` when the function is decorated.
 
 Reusable constraints are just type aliases:
 
@@ -139,6 +177,8 @@ def process_ohlc(
 * `Column(name, *checks)` / `Columns([names], *checks)` check particular columns; a missing
   column is a failure.
 * `Gt/Ge/Lt/Le/Eq/Ne` with two or more column names compare columns row by row (chained).
+* Comparisons and `Between`/`Outside` also take timestamps and durations:
+  `Index(Datetime, Ge(pd.Timestamp("2020-01-01")))`, `Column("hold", Le(pd.Timedelta("1D")))`.
 * `Index(*checks)` checks the index of a Series or DataFrame.
 * A frame-wide numeric check (a comparison, `Finite`, `NotNaN`, `Between`, …) applies to
   every column **without** its own `Column(...)` check. A column check overrides the
@@ -208,9 +248,9 @@ get_config()                                # settings in effect here
 
 | Group | Validators |
 | :--- | :--- |
-| Comparison | `Gt(v)`, `Ge(v)`, `Lt(v)`, `Le(v)`, `Eq(v)`, `Ne(v)`; with column names: `Ge("a", "b", ...)` |
+| Comparison | `Gt(v)`, `Ge(v)`, `Lt(v)`, `Le(v)`, `Eq(v)`, `Ne(v)` (`v` a number, `pd.Timestamp` or `pd.Timedelta`); with column names: `Ge("a", "b", ...)` |
 | Sign | `Positive`, `NonNegative`, `Negative`, `NonPositive` |
-| Range | `Between(lo, hi, inclusive="both")`, `Outside(lo, hi, inclusive="both")` (`inclusive` as in `Series.between`) |
+| Range | `Between(lo, hi, inclusive="both")`, `Outside(lo, hi, inclusive="both")` (`inclusive` as in `Series.between`; numbers or timestamps) |
 | Missing / infinite | `Finite` (no NaN, no ±inf), `NotNaN`, `IsNaN`, `Infinite` |
 | Membership | `OneOf(*values)`, `NotOneOf(*values)` (also accept a list) |
 | Sequence | `MonoUp(strict=False)`, `MonoDown(strict=False)`, `MaxDiff(v)`, `MinDiff(v)`, `Unique` |
@@ -218,7 +258,7 @@ get_config()                                # settings in effect here
 | Structure | `NotEmpty`, `Empty`, `Shape(rows=None, cols=None)`, `Dtype(dtype)`, `Datetime` |
 | DataFrame | `Column(name, *checks)`, `Columns([names], *checks)`, `Index(*checks)` |
 | Custom | `Is(predicate)` (vectorized), `Rows(predicate)` (row by row) |
-| Logic | `&` / `And`, `\|` / `Or`, `~`, `Not(check)` |
+| Logic | `&` / `And`, `\|` / `Or`, `~`, `Not(check)`, `Pass` (always passes), `Fail` (always fails) |
 
 ### Custom validators
 
@@ -232,12 +272,13 @@ Validated[pd.Series, Is(lambda s: s.str.len() <= 12, name="short symbol")]
 For reusable checks, subclass `BaseValidator`:
 
 ```python
-from datawarden import BaseValidator, ValidationResult
+from datawarden import BaseValidator, ValidationContext, ValidationResult
 
 class EvenLength(BaseValidator):
-    def validate(self, data, context) -> ValidationResult:
+    def validate(self, data, context: ValidationContext) -> ValidationResult:
         if len(data) % 2 == 0:
             return ValidationResult(success=True)
+        # Start the message with the check itself, like the built-in validators.
         return ValidationResult(success=False, message=f"{self}: odd length {len(data)}")
 ```
 
@@ -254,14 +295,20 @@ on disk (`~/.cache/datawarden`). Bounds are simplified at decoration time
 (`Gt(0) & Gt(5)` → `Gt(5)`), and contradictions (`Gt(10) & Lt(5)`) raise `LogicError` when
 the function is decorated. Cheap structural checks run before expensive ones.
 
-| Operation (10M rows) | Pandas/NumPy | datawarden (JIT) |
+| Operation (10M rows) | Hand-written pandas | datawarden (JIT) |
 | :--- | :--- | :--- |
-| `Ge(0) & Le(1)` | ~15 ms | ~0.2 ms |
-| `MonoUp` | ~24 ms | ~8 ms |
-| Multi-column `Ge` | ~45 ms | ~0.5 ms |
+| `Ge(0) & Le(1)` | ~19 ms | ~2.6 ms |
+| `MonoUp` | ~26 ms | ~17 ms |
+| Multi-column `Ge("high", "low")` | ~8.4 ms | ~5.6 ms |
 
-With validation skipped, a decorated function costs about 0.1 µs more per call than an
-undecorated one.
+Measured on a 4-core Intel i5-7500T with float64 data, best of 15 runs, including
+the decorator. "Hand-written pandas" is the equivalent one-liner, such as
+`((s >= 0) & (s <= 1)).all()`.
+
+With validation skipped, a decorated function costs about 0.4 µs more per call than an
+undecorated one (`benchmarks/ci_regression.py`). Functions decorated while `skip_validation`
+is on (e.g. `Overrides(skip_validation=True)` around an import) are left unwrapped and
+cost nothing.
 
 ---
 

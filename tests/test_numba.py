@@ -24,8 +24,8 @@ def test_numba_fusion_execution() -> None:
 
   # Each failing part of the fused check is reported on its own line
   msg = str(excinfo.value)
-  assert "Column 'a' failed: Gt(0) (1/3 rows failed)" in msg
-  assert "Column 'a' failed: Lt(10) (1/3 rows failed)" in msg
+  assert "Column('a', Gt(0)) (1/3 rows failed)" in msg
+  assert "Column('a', Lt(10)) (1/3 rows failed)" in msg
 
 
 def test_numba_large_data() -> None:

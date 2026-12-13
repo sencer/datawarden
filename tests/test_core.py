@@ -39,13 +39,13 @@ def test_dataframe_scoping() -> None:
   df3 = pd.DataFrame({"A": [4, 6, 7], "narrow": [8, 9, 10]})
   with pytest.raises(ValidationError) as excinfo:
     process_df(df3)
-  assert "Ge(5) [columns other than ['narrow']]" in str(excinfo.value)
+  assert "Ge(5) [except column 'narrow']" in str(excinfo.value)
 
   # Should fail: 'narrow' has 7 (which is < 8 and not NaN)
   df4 = pd.DataFrame({"A": [5, 6, 7], "narrow": [7, 9, 10]})
   with pytest.raises(ValidationError) as excinfo:
     process_df(df4)
-  assert "Column 'narrow' failed" in str(excinfo.value)
+  assert "Column('narrow', (Ge(8) | IsNaN))" in str(excinfo.value)
 
 
 def test_rich_error_message() -> None:

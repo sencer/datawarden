@@ -1,11 +1,12 @@
 # API Reference
 
-## Decorator
+## Decorator and direct validation
 
 ::: datawarden.core
     options:
       members:
         - validate
+        - check
         - Validated
 
 ## Errors

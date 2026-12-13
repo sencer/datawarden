@@ -2,6 +2,7 @@
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from datawarden.context import ValidationContext
 from datawarden.validators import Ge, IsNaN, Le, Lt, Negative, Positive
@@ -65,19 +66,11 @@ def test_operator_injection():
 
 
 def test_and_empty():
-  """Test empty And validator raises error (no validators provided)."""
-  v = And()
-  data = pd.Series([1, 2])
-  ctx = ValidationContext(root_data=data)
-  # Empty And should raise IndexError - this is intentional
-  # Users should not create empty And validators
-  try:
-    result = v.validate(data, ctx)
-    # If it doesn't raise, it should at least fail validation
-    assert not result.success, "Empty And should fail"
-  except IndexError:
-    # This is expected behavior
-    pass
+  """Empty And/Or fail early at construction time."""
+  with pytest.raises(TypeError, match="at least one validator"):
+    And()
+  with pytest.raises(TypeError, match="at least one validator"):
+    Or()
 
 
 def test_or_with_pass():

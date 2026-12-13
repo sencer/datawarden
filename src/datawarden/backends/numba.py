@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 CACHE_DIR = Path.home() / ".cache" / "datawarden" / "numba"
 
 # Version string for cache invalidation
-BACKEND_VERSION = "1.6.2"
+BACKEND_VERSION = "1.6.3"
 
 
 class NumbaKernels(NamedTuple):
@@ -73,21 +73,23 @@ def _fingerprint(
         parts.append(f"{col_name}={col_index};")
       parts.append(":")
 
-  needs_index = False
-  for v in validators:
-    if v.uses_index:
-      needs_index = True
-      break
-
-  if needs_index:
+  if any(v.uses_index for v in validators):
     parts.append("IDX:")
     if is_range_index:
       parts.append("RANGE:")
 
+  # Fingerprint the expression that is actually compiled: column-mode kernels
+  # use the column-mode builder (multi-column comparisons have no row-mode form).
+  ctx = NumbaContext(col_map=col_map) if col_mode else None
   for i, v in enumerate(validators):
     if i > 0:
       parts.append(":")
-    v.build_numba_expr("x", parts, is_range_index=is_range_index)
+    if ctx is not None:
+      v.build_numba_expr_column_mode(
+        "arr", "i", ctx, parts, is_range_index=is_range_index
+      )
+    else:
+      v.build_numba_expr("x", parts, is_range_index=is_range_index)
   combined = "".join(parts)
   return hashlib.sha256(combined.encode()).hexdigest()[:16]
 
@@ -475,11 +477,14 @@ class DiskCacheBackend:
     if arr.dtype.kind not in "if":
       raise NotImplementedError(f"Unsupported dtype: {arr.dtype}")
 
-    needs_index = False
-    for v in validators:
-      if v.uses_index:
-        needs_index = True
-        break
+    needs_index = any(v.uses_index for v in validators)
+    is_multi_col = arr.ndim > 1 and arr.shape[1] > 1
+    if is_multi_col and (
+      needs_index or any(v.requires_chunk_state for v in validators)
+    ):
+      raise NotImplementedError(
+        "Numba 1D raveling does not support index or sequence checks on multi-column DataFrames"
+      )
 
     idx_info = None
     is_range = False

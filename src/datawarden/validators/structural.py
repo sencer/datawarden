@@ -14,7 +14,9 @@ from .base import (
   Pass,
   Priority,
   ValidationResult,
+  describe_validators,
   ensure_instance,
+  wrap_message,
 )
 
 if TYPE_CHECKING:
@@ -120,6 +122,8 @@ class Columns(And[pd.DataFrame]):
     cols: list[Column[pd.DataFrame]] = [
       Column[pd.DataFrame](name, *validators) for name in names
     ]
+    if not cols:
+      raise TypeError("Columns() requires at least one column name")
     super().__init__(*cols)
 
 
@@ -175,20 +179,14 @@ class Dtype(BaseValidator[DtypeSupported]):
     if not isinstance(data, pd.DataFrame):
       if self.matches(data.dtype):
         return SUCCESS
-      return ValidationResult(
-        success=False, message=f"Expected dtype {self._expected()}, got {data.dtype}"
-      )
+      return ValidationResult(success=False, message=f"{self}: got {data.dtype}")
 
     failed = {str(c): str(t) for c, t in data.dtypes.items() if not self.matches(t)}
     if failed:
       return ValidationResult(
-        success=False,
-        message=f"Expected all columns to have dtype {self._expected()}, got {failed}",
+        success=False, message=f"{self}: columns with other dtypes {failed}"
       )
     return SUCCESS
-
-  def _expected(self) -> str:
-    return str(self.dtype)
 
   @override
   def __str__(self) -> str:
@@ -208,10 +206,6 @@ class Datetime(Dtype):
     return pd.api.types.is_datetime64_any_dtype(dtype)
 
   @override
-  def _expected(self) -> str:
-    return "datetime64"
-
-  @override
   def __str__(self) -> str:
     return "Datetime"
 
@@ -225,6 +219,10 @@ class Shape(BaseValidator["pd.Series[float] | pd.DataFrame"]):
 
   def __init__(self, rows: int | None = None, cols: int | None = None) -> None:
     super().__init__()
+    if rows is not None and rows < 0:
+      raise ValueError(f"Shape: rows must be >= 0, got {rows}")
+    if cols is not None and cols < 0:
+      raise ValueError(f"Shape: cols must be >= 0, got {cols}")
     self.rows = rows
     self.cols = cols
 
@@ -236,21 +234,17 @@ class Shape(BaseValidator["pd.Series[float] | pd.DataFrame"]):
     shape = data.shape
     current_rows = shape[0]
     if self.rows is not None and current_rows != self.rows:
-      return ValidationResult(
-        success=False, message=f"Expected {self.rows} rows, got {current_rows}"
-      )
+      return ValidationResult(success=False, message=f"{self}: got {current_rows} rows")
 
     if self.cols is not None:
       if len(shape) < DIM_2D:
         return ValidationResult(
-          success=False,
-          message=f"Expected {self.cols} cols, but object is 1D",
+          success=False, message=f"{self}: data is one-dimensional"
         )
       current_cols = shape[1]
       if current_cols != self.cols:
         return ValidationResult(
-          success=False,
-          message=f"Expected {self.cols} cols, got {current_cols}",
+          success=False, message=f"{self}: got {current_cols} columns"
         )
 
     return SUCCESS
@@ -268,36 +262,50 @@ class Shape(BaseValidator["pd.Series[float] | pd.DataFrame"]):
     return f"Shape({', '.join(args)})"
 
 
-class NotEmpty(BaseValidator["pd.Series[float] | pd.DataFrame"]):
+class NotEmpty(BaseValidator[PandasLike]):
   __slots__ = ()
   priority = Priority.STRUCTURAL
 
+  @property
   @override
-  def validate(
-    self, data: pd.Series[float] | pd.DataFrame, context: ValidationContext
-  ) -> ValidationResult:
+  def chunkable(self) -> bool:
+    return False
+
+  @override
+  def validate(self, data: PandasLike, context: ValidationContext) -> ValidationResult:
     del context  # Unused
-    if data.shape[0] > 0:
+    if len(data) > 0:
       return SUCCESS
-    return ValidationResult(success=False, message="Data is empty")
+    return ValidationResult(success=False, message=f"{self}: data is empty")
+
+  @override
+  def negate(self) -> Empty:
+    return Empty()
 
   @override
   def __str__(self) -> str:
     return "NotEmpty"
 
 
-class Empty(BaseValidator["pd.Series[float] | pd.DataFrame"]):
+class Empty(BaseValidator[PandasLike]):
   __slots__ = ()
   priority = Priority.STRUCTURAL
 
+  @property
   @override
-  def validate(
-    self, data: pd.Series[float] | pd.DataFrame, context: ValidationContext
-  ) -> ValidationResult:
+  def chunkable(self) -> bool:
+    return False
+
+  @override
+  def validate(self, data: PandasLike, context: ValidationContext) -> ValidationResult:
     del context  # Unused
-    if data.shape[0] == 0:
+    if len(data) == 0:
       return SUCCESS
-    return ValidationResult(success=False, message="Data is not empty")
+    return ValidationResult(success=False, message=f"{self}: got {len(data)} rows")
+
+  @override
+  def negate(self) -> NotEmpty:
+    return NotEmpty()
 
   @override
   def __str__(self) -> str:
@@ -328,12 +336,12 @@ class Index(BaseValidator["pd.Series[float] | pd.DataFrame"]):
   @property
   @override
   def numba_supported(self) -> bool:
-    return self.validator.numba_supported
+    return False
 
   @property
   @override
   def numba_fusable(self) -> bool:
-    return self.validator.numba_fusable
+    return False
 
   @property
   @override
@@ -349,6 +357,11 @@ class Index(BaseValidator["pd.Series[float] | pd.DataFrame"]):
   @override
   def requires_chunk_state(self) -> bool:
     return self.validator.requires_chunk_state
+
+  @property
+  @override
+  def row_wise(self) -> bool:
+    return self.validator.row_wise
 
   @override
   def build_numba_expr(
@@ -387,7 +400,7 @@ class Index(BaseValidator["pd.Series[float] | pd.DataFrame"]):
     if not res.success:
       return ValidationResult(
         success=False,
-        message=f"Index validation failed: {res.message}",
+        message=wrap_message(str(self), self.validator, res.message),
         mask=res.mask,
       )
     return SUCCESS
@@ -399,7 +412,7 @@ class Index(BaseValidator["pd.Series[float] | pd.DataFrame"]):
 
   @override
   def __str__(self) -> str:
-    return f"Index({self.validator})"
+    return f"Index({describe_validators(self.validator)})"
 
 
 class Column[T: (pd.Series[float], pd.DataFrame)](BaseValidator[T]):
@@ -427,12 +440,12 @@ class Column[T: (pd.Series[float], pd.DataFrame)](BaseValidator[T]):
   @property
   @override
   def numba_supported(self) -> bool:
-    return self.validator.numba_supported
+    return False
 
   @property
   @override
   def numba_fusable(self) -> bool:
-    return self.validator.numba_fusable
+    return False
 
   @property
   @override
@@ -443,6 +456,11 @@ class Column[T: (pd.Series[float], pd.DataFrame)](BaseValidator[T]):
   @override
   def requires_chunk_state(self) -> bool:
     return self.validator.requires_chunk_state
+
+  @property
+  @override
+  def row_wise(self) -> bool:
+    return self.validator.row_wise
 
   @override
   def build_numba_expr(
@@ -478,29 +496,19 @@ class Column[T: (pd.Series[float], pd.DataFrame)](BaseValidator[T]):
     try:
       target_data = data[self.column] if isinstance(data, pd.DataFrame) else data
     except KeyError:
+      # Same message for every check on the column, so it is reported once.
       return ValidationResult(
-        success=False, message=f"Column '{self.column}' not found"
+        success=False, message=f"Column({self.column!r}): column not found"
       )
 
     res = self.validator.validate(target_data, context)
     if res.success:
       return SUCCESS
-
-    msg = f"Column '{self.column}' failed"
-    if res.message:
-      msg += f": {res.message}"
-
-    # Return a mask with the failure in our column
-    mask = None
-    if res.mask is not None:
-      if isinstance(data, pd.DataFrame):
-        mask = pd.DataFrame(True, index=data.index, columns=data.columns)
-        mask[self.column] = res.mask
-      else:
-        # If data is a Series, just use the inner mask
-        mask = res.mask
-
-    return ValidationResult(success=False, message=msg, mask=mask)
+    return ValidationResult(
+      success=False,
+      message=wrap_message(str(self), self.validator, res.message),
+      mask=res.mask,
+    )
 
   @override
   def decompose(self) -> list[BaseValidator[T]]:
@@ -509,4 +517,5 @@ class Column[T: (pd.Series[float], pd.DataFrame)](BaseValidator[T]):
 
   @override
   def __str__(self) -> str:
-    return f"Column('{self.column}', {self.validator})"
+    checks = describe_validators(self.validator)
+    return f"Column({self.column!r}{', ' if checks else ''}{checks})"

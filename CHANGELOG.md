@@ -23,6 +23,37 @@ A pass over the public API so it behaves consistently and does what the annotati
   clear `TypeError`. Names defined in an enclosing function now resolve.
 - Converting durations for `NoTimeGaps`/`MaxGap` went through float seconds; it is exact now.
 - `Dtype("category")` and other pandas extension dtypes are supported.
+- `Not(check)` now negates row-by-row for non-NumPy validators that return masks
+  (such as `OneOf`, `Is`, `Rows`, multi-column comparisons) instead of inverting
+  whole-object pass/fail. `Not` also forwards `uses_index` for Numba index checks.
+- `Ne` and `NotOneOf` now reject `NaN`/`NA` consistently with every other validator
+  and with the documented `~` contract. `OneOf`/`NotOneOf` and `IsNaN`/`NotNaN` now
+  work across all pandas dtypes (strings, datetimes, nullable `Int64`, etc.).
+- `And`/`Or`/`Not` and `MaxDiff`/`MinDiff` no longer crash with `AttributeError`
+  when producing failure masks on `pd.Index`.
+- `NoTimeGaps`/`MaxGap` handle `NaT` without int64 overflow and reject negative durations.
+- `MonoUp`/`MonoDown` and `MaxDiff`/`MinDiff` Numba kernels reject leading `NaN`s.
+- `Unique`, `MonoUp`/`MonoDown`, and `NoTimeGaps`/`MaxGap` report clear messages when
+  applied to a DataFrame instead of raising `AttributeError`/`ValueError`.
+- Chunked validation now respects `precondition` checks; return validation respects
+  `enforce_cow`.
+- Fixed `Column(...) | Column(...)` and `Not(Column(...))` returning wrong results due
+  to Numba 1D raveling and padded DataFrame masks.
+- Fixed Numba 1D raveling on multi-column DataFrames when combined with `Index(...)`
+  (out-of-bounds index access) or cross-row checks like `MaxDiff` (cross-column diffs).
+- A stateful check listed twice (`MonoUp, MonoUp`, or one instance reused) failed
+  with "broken between chunks" on valid data. Repeated identical checks now run once.
+- Stateful checks inside `|`, `&` or `Not` (e.g. `MinDiff(1) | IsNaN`) lost their state
+  between chunks and could pass invalid data when `chunk_size_rows` was set.
+- `Not(check)` on empty data gave different answers with and without Numba; row-wise
+  checks now pass on empty data in every mode (`~Empty` still fails, as it should).
+- `MaxDiff`/`MinDiff` crashed on an empty multi-column DataFrame.
+- `Validated[Gt(0), pd.Series]` (arguments swapped) silently disabled validation; it
+  now raises `TypeError` when the function is decorated.
+- `*args` / `**kwargs` annotated with `Validated[...]` were checked as a whole tuple /
+  dict (and always failed the type check); each element is checked now.
+- `enforce_cow=True` emitted a deprecation warning on pandas 3, where Copy-on-Write
+  is always on; it is a no-op there now.
 
 ### Added
 
@@ -45,12 +76,35 @@ A pass over the public API so it behaves consistently and does what the annotati
 - Validators check their arguments when constructed: `Ge("a")`, `Between(0, 1, inclusive="x")`,
   `Between(2, 1)`, `Columns("a", ...)`, `MaxDiff(-1)` and invalid durations fail with a clear message.
 - `OneOf`/`NotOneOf` also accept a single list: `OneOf(["a", "b"])`.
+- **Direct validation**: `check(data, *validators, name="value")` validates a value
+  imperatively (also accepting a `Validated[...]` type alias) and returns it unchanged.
+- **Bare validator classes in logic operators**: `Finite & Positive`, `IsNaN | Gt(0)`,
+  `~Positive`, `~NotEmpty` work symmetrically with instances.
+- `@validate` works in either order with `@staticmethod` and `@classmethod`.
+- `NotEmpty` and `Empty` negate to each other and work on `pd.Index`.
+- `ValidationContext` is exported at the top level for custom validators.
+- `And()`, `Or()`, `Columns([])`, `Shape(rows=-1)`, `NaN` bounds, and negative gap
+  durations fail early at construction time.
+- **Datetime bounds**: comparisons and `Between`/`Outside` accept `pd.Timestamp`,
+  `pd.Timedelta`, `datetime`, `date`, `timedelta` and NumPy datetimes:
+  `Index(Datetime, Ge(pd.Timestamp("2020-01-01")))`.
+- `pd.Series[float]` and other pandas-stubs type arguments work in annotations
+  (with `from __future__ import annotations`, or on Python 3.14).
+- `Pass` and `Fail` are documented.
 
 ### Changed (may affect existing code)
 
 - Error message format: `Validation failed in 'f':` followed by one
-  ` - argument 'x': <check> (n/m rows failed)` line per failure. Checks print as code:
-  `Gt(0)` instead of `>0.0`.
+  ` - argument 'x': <check> (n/m rows failed)` line per failure. Every line starts with
+  the check as written (`Gt(0)`, `Column('a', Positive)`, `Index(MonoUp)`), optionally
+  followed by `: detail` (`NotEmpty: data is empty`, `Shape(rows=2): got 3 rows`,
+  `Dtype(int64): got float64`). Identical lines are reported once.
+- `check()` errors read `Validation failed for '<name>':` followed by the failures.
+- `~Finite` is now `Infinite` and `~Infinite` is `Finite`: like every other `~`, they
+  reject NaN. Use `Not(Finite)` or `~Finite | IsNaN` to accept NaN.
+- `A & ~A` (e.g. `Gt(0) & Le(0)`) raises `LogicError` when the function is decorated,
+  like `Gt(0), Le(0)` already did, instead of failing on every call.
+- `NotIsNaN` is deprecated (use `NotNaN`) and no longer in `__all__`.
 - `fail_fast=True` now means "stop at the first failure" (it previously only skipped
   computing masks inside Numba kernels).
 - A check that raises an exception is reported as a validation failure instead of

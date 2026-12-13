@@ -58,7 +58,7 @@ def test_monoup_strict_chunked_fails_on_equal_boundary() -> None:
 
   with Overrides(chunk_size_rows=2), pytest.raises(ValidationError) as exc:
     process_strict(s)
-  assert "Monotonicity broken between chunks" in str(exc.value)
+  assert "MonoUp(strict=True): broken between chunks" in str(exc.value)
 
 
 def test_monoup_strict_chunked_passes_on_increasing_boundary() -> None:
@@ -100,7 +100,7 @@ def test_chunking_notimegaps() -> None:
     with pytest.raises(ValidationError) as exc:
       process_time(s_broken)
     # Verify it catches the gap between chunks
-    assert "Time gap found between chunks" in str(exc.value)
+    assert "NoTimeGaps('1h'): broken between chunks" in str(exc.value)
 
 
 def test_chunking_stateless_metric() -> None:
@@ -135,7 +135,7 @@ def test_chunking_exact_shape_validates_full_data() -> None:
   with Overrides(chunk_size_rows=2), pytest.raises(ValidationError) as exc:
     process_shape(pd.Series([1, 2, 3, 4, 5]))
 
-  assert "Expected 4 rows, got 5" in str(exc.value)
+  assert "Shape(rows=4): got 5 rows" in str(exc.value)
 
 
 def test_chunking_unique_validates_across_chunks() -> None:
@@ -228,4 +228,4 @@ def test_chunking_with_parallelism() -> None:
     # Should fail on 'b'
     with pytest.raises(ValidationError) as exc:
       process_parallel(df)
-    assert "Column 'b' failed: Lt(10)" in str(exc.value)
+    assert "Column('b', Lt(10))" in str(exc.value)

@@ -13,12 +13,15 @@ import pandas as pd
 import pytest
 
 from datawarden import (
+  And,
+  BaseValidator,
   Between,
   Column,
   Columns,
   Config,
   Datetime,
   Dtype,
+  Empty,
   Eq,
   Finite,
   Ge,
@@ -27,21 +30,29 @@ from datawarden import (
   Is,
   IsNaN,
   Le,
+  Lt,
   MaxDiff,
   MaxGap,
   MonoUp,
   Ne,
+  NonPositive,
+  Not,
   NotEmpty,
   NoTimeGaps,
   NotNaN,
+  NotOneOf,
   OneOf,
+  Or,
   Outside,
   Overrides,
   Positive,
+  Shape,
   Unique,
   Validated,
+  ValidationContext,
   ValidationError,
   ValidationWarning,
+  check,
   config,
   get_config,
   validate,
@@ -239,7 +250,7 @@ def test_all_failures_are_reported_together() -> None:
   assert str(err) == (
     "Validation failed in 'f':\n"
     " - argument 'a': Gt(0) (1/1 rows failed)\n"
-    " - argument 'b': Data is empty"
+    " - argument 'b': NotEmpty: data is empty"
   )
   assert err.details == str(err).splitlines()[1:]
   mask = err.results["a"][0].mask
@@ -268,7 +279,7 @@ def test_each_failing_part_of_a_fused_check_is_reported() -> None:
   msg = str(exc.value)
   assert "Ge('high', 'open', 'low') (1/2 rows failed)" in msg
   assert "Ge('high', 'close', 'low') (1/2 rows failed)" in msg
-  assert "Index validation failed: Not monotonically increasing" in msg
+  assert "Index(MonoUp) (1/2 rows failed)" in msg
 
 
 def test_validation_error_is_value_error_and_picklable() -> None:
@@ -303,7 +314,7 @@ def test_precondition_failure_skips_remaining_checks() -> None:
   with pytest.raises(ValidationError) as exc:
     f(pd.Series(["a", "b"]))
   assert len(exc.value.details) == 1
-  assert "Expected dtype float64, got object" in str(exc.value)
+  assert "Dtype(float64): got " in str(exc.value)  # object, or str on pandas 3
 
 
 def test_parallel_and_chunked_messages_are_well_formed() -> None:
@@ -351,7 +362,7 @@ def test_warn_only_emits_validation_warning() -> None:
 
 
 def test_unresolvable_annotation_raises_clear_error() -> None:
-  def f(x: Validated[pd.Series[float], Finite]) -> None:  # string annotation
+  def f(x: Validated[pd.Series, UndefinedCheck]) -> None:  # noqa: F821  # pyright: ignore[reportUndefinedVariable]
     pass
 
   wrapped = validate(f)  # decoration must not fail: names may appear later
@@ -539,7 +550,7 @@ def test_datetime_accepts_any_resolution_and_timezone() -> None:
   f(pd.Series(pd.date_range("2024", periods=3, freq="D")))
   f(pd.Series(pd.date_range("2024", periods=3, freq="D", tz="UTC")))
   f(pd.Series(pd.date_range("2024", periods=3, freq="D").as_unit("s")))
-  with pytest.raises(ValidationError, match="datetime64"):
+  with pytest.raises(ValidationError, match=r"Datetime: got int64"):
     f(pd.Series([1, 2]))
 
 
@@ -556,5 +567,277 @@ def test_time_gap_durations() -> None:
     pass
 
   f()
-  with pytest.raises(ValidationError, match=r"expected exactly 0 days 00:01:00"):
+  with pytest.raises(
+    ValidationError,
+    match=r"NoTimeGaps\(Timedelta\(.0 days 00:01:00.\)\) \(1/3 rows failed\)",
+  ):
     f(y=s.index.delete(1))
+
+
+# ---------------------------------------------------------------------------
+# Direct validation with check()
+# ---------------------------------------------------------------------------
+
+
+def test_check_direct_validators_and_aliases() -> None:
+  s = pd.Series([1.0, 2.0, 3.0])
+  assert check(s, NotEmpty, Finite, Positive) is s
+
+  with pytest.raises(
+    ValidationError, match=r"Validation failed for .prices.:\n - Positive \(1/2 rows"
+  ):
+    check(pd.Series([1.0, -2.0]), Finite, Positive, name="prices")
+
+  type Prices = Validated[pd.Series, NotEmpty, Finite, Positive]
+  assert check(s, Prices) is s
+  assert check(None, Prices | None) is None
+
+  with pytest.raises(ValidationError, match=r"Expected pandas\.Series, got int"):
+    check(42, Prices)  # pyright: ignore[reportArgumentType]
+
+
+def test_check_respects_overrides_and_errors() -> None:
+  bad = pd.Series([-1.0])
+  with Overrides(warn_only=True), pytest.warns(ValidationWarning, match="Positive"):
+    assert check(bad, Positive) is bad
+
+  with Overrides(skip_validation=True):
+    assert check(bad, Positive) is bad
+
+  with Overrides(fail_fast=True), pytest.raises(ValidationError) as exc:
+    check(bad, Positive)
+  assert "rows failed" not in str(exc.value)
+
+  with Overrides(enforce_cow=True):
+    assert check(pd.Series([1.0]), Positive).tolist() == [1.0]
+
+  with pytest.raises(TypeError, match="at least one validator"):
+    check(bad)
+  with pytest.raises(TypeError, match="requires arguments"):
+    check(bad, Gt)
+  with pytest.raises(TypeError, match="Expected a validator"):
+    check(bad, 123)
+
+
+# ---------------------------------------------------------------------------
+# Bare validator class operators and negation
+# ---------------------------------------------------------------------------
+
+
+def test_bare_validator_classes_in_logic_operators() -> None:
+  assert (Finite & Positive) == And(Finite(), Positive())
+  assert (IsNaN | Gt(0)) == Or(IsNaN(), Gt(0))
+  assert (Gt(0) | IsNaN) == Or(Gt(0), IsNaN())
+  assert (Positive & Gt(5)) == And(Positive(), Gt(5))
+  assert (Gt(5) & Positive) == And(Gt(5), Positive())
+  assert (~Positive) == NonPositive()
+  assert (~NotEmpty) == Empty()
+  assert (~Empty) == NotEmpty()
+
+  # Non-validator union types still work as standard type annotations.
+  union = BaseValidator | None
+  assert type(None) in union.__args__
+
+  with pytest.raises(TypeError, match="requires arguments"):
+    _ = ~Gt  # pyright: ignore[reportOperatorIssue]
+  with pytest.raises(TypeError, match="requires arguments"):
+    _ = Gt & Positive  # pyright: ignore[reportOperatorIssue]
+
+  @validate
+  def f(x: Validated[pd.Series, IsNaN | Positive]) -> None:
+    pass
+
+  f(pd.Series([1.0, np.nan]))
+  with pytest.raises(ValidationError):
+    f(pd.Series([-1.0, np.nan]))
+
+
+def test_not_negates_row_wise_for_non_numpy_validators() -> None:
+  @validate
+  def f(s: Validated[pd.Series, Not(OneOf("a", "b"))]) -> None:
+    pass
+
+  f(pd.Series(["c", "d"]))
+  with pytest.raises(ValidationError, match=r"1/2 rows failed"):
+    f(pd.Series(["a", "c"]))
+  with pytest.raises(ValidationError):
+    f(pd.Series(["a", "b"]))
+
+  @validate
+  def g(s: Validated[pd.Series, Not(Is(lambda x: x > 0))]) -> None:
+    pass
+
+  g(pd.Series([-1, 0]))
+  with pytest.raises(ValidationError, match=r"1/2 rows failed"):
+    g(pd.Series([1, -1]))
+
+  assert Not(Index(Gt(0))).uses_index
+
+
+# ---------------------------------------------------------------------------
+# NaN, NaT, nullable dtypes, and Index masks
+# ---------------------------------------------------------------------------
+
+
+def test_ne_and_notoneof_reject_nan_and_support_nullable_dtypes() -> None:
+  with pytest.raises(ValidationError):
+    check(pd.Series([1.0, np.nan]), Ne(0))
+  check(pd.Series([1.0, np.nan]), Ne(0) | IsNaN)
+
+  # Numba path for Ne (scalar and column comparison)
+  with Overrides(numba_threshold=0):
+    with pytest.raises(ValidationError):
+      check(pd.Series([1.0, np.nan]), Ne(0))
+    df_nan = pd.DataFrame({"a": [1.0, np.nan], "b": [2.0, 2.0]})
+    with pytest.raises(ValidationError):
+      check(df_nan, Ne("a", "b"))
+
+  with pytest.raises(ValidationError):
+    check(pd.Series(["c", None]), NotOneOf("a", "b"))
+  check(pd.Series(["c", np.nan]), NotOneOf("a", "b") | IsNaN)
+
+  nullable = pd.Series([1, pd.NA], dtype="Int64")
+  with pytest.raises(ValidationError):
+    check(nullable, OneOf(1, 2))
+  with pytest.raises(ValidationError):
+    check(nullable, NotOneOf(2, 3))
+
+  # IsNaN / NotNaN work across non-float dtypes (strings, datetimes, Int64)
+  check(pd.Series(["a", "b"]), NotNaN)
+  with pytest.raises(ValidationError):
+    check(pd.Series(["a", None]), NotNaN)
+  with pytest.raises(ValidationError):
+    check(pd.Series(pd.to_datetime(["2024-01-01", "NaT"])), NotNaN)
+  with pytest.raises(ValidationError):
+    check(nullable, NotNaN)
+  check(pd.Series([None, np.nan], dtype=object), IsNaN)
+
+
+def test_index_masks_do_not_crash() -> None:
+  s = pd.Series([1.0, 2.0, 3.0], index=pd.Index([-1.0, 5.0, 20.0]))
+  with pytest.raises(ValidationError, match=r"Index\(Gt\(0\)\) \(1/3 rows failed\)"):
+    check(s, Index(Gt(0) & Lt(10)))
+  res = (Gt(0) & Lt(10)).validate(s.index, ValidationContext(root_data=s.index))
+  assert not res.success
+  assert res.mask is not None
+  with pytest.raises(ValidationError, match=r"1/3 rows failed"):
+    check(s, Index(Gt(10) | Lt(0)))
+  with pytest.raises(ValidationError, match=r"2/3 rows failed"):
+    check(s, Index(Not(Gt(0))))
+  with Overrides(chunk_size_rows=2), pytest.raises(ValidationError):
+    check(s, Index(MaxDiff(2)))
+  check(pd.Index([1, 2]), NotEmpty)
+  with pytest.raises(ValidationError):
+    check(pd.Index([]), NotEmpty)
+
+
+def test_time_gaps_handle_nat_and_sequence_validators_reject_dataframe() -> None:
+  with pytest.raises(ValidationError):
+    check(pd.Series(pd.to_datetime(["NaT"])), MaxGap("1D"))
+  with pytest.raises(ValidationError, match=r"1/2 rows failed"):
+    check(pd.Series(pd.to_datetime(["2024-01-01", "NaT"])), MaxGap("1D"))
+  with pytest.raises(ValidationError, match=r"2/2 rows failed"):
+    check(pd.Series(pd.to_datetime(["NaT", "2024-01-01"])), NoTimeGaps("1D"))
+
+  df = pd.DataFrame({"a": [1.0, 2.0], "b": [3.0, 4.0]})
+  for v in (Unique(), MonoUp(), NoTimeGaps("1D"), MaxGap("1D")):
+    with pytest.raises(ValidationError, match="requires a Series or Index"):
+      check(df, v)
+
+
+def test_numba_leading_nan_rejected_for_monotonic_and_diff() -> None:
+  s = pd.Series([np.nan, 1.0, 2.0])
+  with Overrides(numba_threshold=0):
+    with pytest.raises(ValidationError):
+      check(s, MonoUp, MaxDiff(5))
+    with pytest.raises(ValidationError):
+      check(pd.Series([np.nan]), MonoUp, MaxDiff(5))
+
+
+@pytest.mark.parametrize(
+  ("factory", "error", "match"),
+  [
+    (lambda: Gt(float("nan")), ValueError, "NaN"),
+    (lambda: Eq(float("nan")), ValueError, "NaN"),
+    (lambda: Between(float("nan"), 1), ValueError, "NaN"),
+    (lambda: Between("a", "z"), TypeError, "real numbers"),  # pyright: ignore[reportArgumentType]
+    (lambda: MaxDiff(float("nan")), ValueError, "NaN"),
+    (lambda: MaxGap("-1min"), ValueError, "non-negative"),
+    (lambda: Shape(rows=-1), ValueError, "rows"),
+    (lambda: Shape(cols=-1), ValueError, "cols"),
+    (lambda: Columns([], Gt(0)), TypeError, "at least one column"),
+    (And, TypeError, "at least one validator"),
+    (Or, TypeError, "at least one validator"),
+  ],
+)
+def test_additional_invalid_construction_fails_early(
+  factory: object, error: type[Exception], match: str
+) -> None:
+  with pytest.raises(error, match=match):
+    factory()  # pyright: ignore[reportCallIssue]
+
+
+def test_staticmethod_and_classmethod_decorator_order() -> None:
+  class Ops:
+    @validate
+    @staticmethod
+    def s_above(x: Validated[pd.Series, Positive]) -> float:
+      return float(x.sum())
+
+    @validate
+    @classmethod
+    def c_above(cls, x: Validated[pd.Series, Positive]) -> str:
+      return f"{cls.__name__}:{len(x)}"
+
+  assert Ops.s_above(pd.Series([1.0, 2.0])) == 3.0
+  with pytest.raises(ValidationError, match="Positive"):
+    Ops.s_above(pd.Series([-1.0]))
+
+  assert Ops.c_above(pd.Series([1.0, 2.0])) == "Ops:2"
+  with pytest.raises(ValidationError, match="Positive"):
+    Ops.c_above(pd.Series([-1.0]))
+
+
+def test_chunked_respects_precondition_and_exports_context() -> None:
+  assert ValidationContext is not None
+  with Overrides(chunk_size_rows=2), pytest.raises(ValidationError) as exc:
+    check(pd.Series([1.0, 2.0, -3.0, 4.0]), Shape(rows=2), Positive)
+  assert len(exc.value.details) == 1
+  assert "Shape(rows=2): got 4 rows" in str(exc.value)
+
+
+def test_column_or_and_not_behave_correctly() -> None:
+  # Both columns fail -> Or must fail (not silently succeed due to padded True masks)
+  df_both_bad = pd.DataFrame({"a": [-1.0, -2.0], "b": [-3.0, -4.0]})
+  with pytest.raises(ValidationError):
+    check(df_both_bad, Column("a", Gt(0)) | Column("b", Gt(0)))
+
+  # Each row satisfies at least one column -> Or passes
+  df_mixed = pd.DataFrame({"a": [1.0, -2.0], "b": [-3.0, 4.0]})
+  check(df_mixed, Column("a", Gt(0)) | Column("b", Gt(0)))
+
+  # Not(Column("a", Gt(0))) only negates column "a", unaffected by column "b"
+  df_neg_a = pd.DataFrame({"a": [-1.0, -2.0], "b": [10.0, 20.0]})
+  check(df_neg_a, Not(Column("a", Gt(0))))
+  with pytest.raises(ValidationError, match=r"1/2 rows failed"):
+    check(pd.DataFrame({"a": [1.0, -2.0], "b": [10.0, 20.0]}), Not(Column("a", Gt(0))))
+
+
+def test_numba_multi_column_dataframe_with_index_or_sequence_is_safe() -> None:
+  # Multi-column DataFrame + MaxDiff must not diff across column boundaries in Numba
+  df = pd.DataFrame(
+    {"a": [1.0, 2.0, 3.0], "b": [100.0, 101.0, 102.0]},
+    index=pd.Index([10.0, 20.0, 30.0]),
+  )
+  with Overrides(numba_threshold=0):
+    check(df, Finite, MaxDiff(5))
+    check(df, Finite, Index(Gt(0)))
+    with pytest.raises(ValidationError, match=r"Index\(Gt\(15\)\)"):
+      check(df, Finite, Index(Gt(15)))
+
+
+def test_check_rejects_none_unless_optional() -> None:
+  with pytest.raises(ValidationError, match="Expected non-None value"):
+    check(None, NotEmpty)
+  with pytest.raises(ValidationError, match="Expected non-None value"):
+    check(None, Positive)
