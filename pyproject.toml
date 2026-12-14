@@ -1,6 +1,6 @@
 [project]
 name = "datawarden"
-version = "0.2.0"
+version = "0.2.1"
 description = "Declarative data validation library for Pandas"
 authors = [{ name = "Sencer S.", email = "nospam@gmail.com" }]
 license = { text = "MIT" }
