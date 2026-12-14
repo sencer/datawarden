@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Numba is now an optional dependency: install it with `pip install 'datawarden[numba]'`.
+  Without it, `use_numba` is always `False` and every check runs on NumPy/pandas with
+  the same results. Previously a missing Numba was only handled by failing to compile
+  a kernel on every large call.
+
 ## 0.2.0
 
 A pass over the public API so it behaves consistently and does what the annotations say.

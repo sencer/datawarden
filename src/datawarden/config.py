@@ -12,6 +12,7 @@ from __future__ import annotations
 from contextlib import ContextDecorator
 from contextvars import ContextVar
 import dataclasses
+import importlib.util
 import os
 from typing import TYPE_CHECKING, TypedDict, Unpack, override
 
@@ -19,6 +20,10 @@ if TYPE_CHECKING:
   from collections.abc import Callable
   from contextvars import Token
   from types import TracebackType
+
+
+# Numba is an optional dependency (``pip install 'datawarden[numba]'``).
+NUMBA_AVAILABLE: bool = importlib.util.find_spec("numba") is not None
 
 
 class ConfigParams(TypedDict, total=False):
@@ -44,7 +49,8 @@ class Config:
     fail_fast: Stop at the first failing check and skip computing per-row
       failure counts.
     chunk_size_rows: Validate inputs longer than this in chunks of this many rows.
-    use_numba: Allow Numba JIT kernels.
+    use_numba: Allow Numba JIT kernels. Always ``False`` when Numba is not
+      installed.
     numba_threshold: Minimum number of rows before Numba kernels are used.
     parallel_threshold_rows: Minimum number of rows before independent checks on
       one argument run in a thread pool.
@@ -63,6 +69,8 @@ class Config:
   enforce_cow: bool = False
 
   def __post_init__(self) -> None:
+    if self.use_numba and not NUMBA_AVAILABLE:
+      object.__setattr__(self, "use_numba", False)
     if self.chunk_size_rows is not None and self.chunk_size_rows <= 0:
       raise ValueError(
         f"chunk_size_rows must be a positive integer or None, got {self.chunk_size_rows}"

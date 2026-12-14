@@ -9,7 +9,6 @@ requires-python = ">=3.12"
 dependencies = [
     "pandas>=2.0.0",
     "numpy>=1.20.0",
-    "numba>=0.57.0",
     "filelock>=3.13.0",
 ]
 
@@ -20,7 +19,9 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/datawarden"]
 [project.optional-dependencies]
+numba = ["numba>=0.57.0"]
 dev = [
+    "numba>=0.57.0",
     "basedpyright==1.37.1",  # pinned for the same reason as ruff below
     "hypothesis>=6.148.11",
     "pytest-cov>=7.0.0",

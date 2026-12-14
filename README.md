@@ -20,10 +20,12 @@ for large inputs, compiled with Numba.
 ## Installation
 
 ```bash
-pip install datawarden      # or: uv add datawarden
+pip install datawarden            # or: uv add datawarden
+pip install 'datawarden[numba]'   # with Numba-compiled kernels for large inputs
 ```
 
-Requires Python 3.12+.
+Requires Python 3.12+. Numba is optional: without it every check runs on plain
+NumPy/pandas and gives the same results, only slower on large inputs.
 
 ---
 
@@ -232,7 +234,7 @@ get_config()                                # settings in effect here
 | `warn_only` | `False` | `DATAWARDEN_WARN_ONLY` | Emit `ValidationWarning` instead of raising. |
 | `fail_fast` | `False` | `DATAWARDEN_FAIL_FAST` | Stop at the first failure; skip row counts. |
 | `chunk_size_rows` | `None` | `DATAWARDEN_CHUNK_SIZE` | Validate longer inputs in chunks of this size. |
-| `use_numba` | `True` | `DATAWARDEN_USE_NUMBA` | Allow Numba kernels. |
+| `use_numba` | `True` | `DATAWARDEN_USE_NUMBA` | Allow Numba kernels (always off when Numba is not installed). |
 | `numba_threshold` | `5000` | `DATAWARDEN_NUMBA_THRESHOLD` | Minimum rows before Numba kernels are used. |
 | `parallel_threshold_rows` | `100000` | `DATAWARDEN_PARALLEL_THRESHOLD` | Minimum rows before independent checks run in threads. |
 | `max_workers` | `4` | `DATAWARDEN_MAX_WORKERS` | Thread pool size. |
@@ -290,7 +292,7 @@ needs the whole dataset at once.
 
 ## Performance
 
-Consecutive element-wise checks are fused into one Numba kernel, compiled once and cached
+With the `numba` extra installed, consecutive element-wise checks are fused into one Numba kernel, compiled once and cached
 on disk (`~/.cache/datawarden`). Bounds are simplified at decoration time
 (`Gt(0) & Gt(5)` → `Gt(5)`), and contradictions (`Gt(10) & Lt(5)`) raise `LogicError` when
 the function is decorated. Cheap structural checks run before expensive ones.
