@@ -22,11 +22,11 @@ packages = ["src/datawarden"]
 numba = ["numba>=0.57.0"]
 dev = [
     "numba>=0.57.0",
-    "basedpyright>=1.36.2",
+    "basedpyright==1.37.1",  # pinned for the same reason as ruff below
     "hypothesis>=6.148.11",
     "pytest-cov>=7.0.0",
     "pytest>=9.0.2",
-    "ruff>=0.14.10",
+    "ruff==0.14.13",  # pinned: preview rules + no lockfile means new ruff releases break CI
     "pandas-stubs>=2.3.3",
     "loguru>=0.7.2",
 ]
